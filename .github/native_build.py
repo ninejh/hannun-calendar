@@ -126,7 +126,8 @@ class CPUBudget:
         self.folder = root / 'build/build-cpu/scheduler'
         resources.require(not any(p.is_symlink() for p in [self.folder, *self.folder.parents]), 'Symlink CPU budget path refused')
         self.folder.mkdir(parents=True, exist_ok=True)
-        self.pressure = pressure
+        self.github_actions = os.environ.get('GITHUB_ACTIONS') == 'true'
+        self.pressure = pressure and not self.github_actions
         self.timeout = float(timeout if timeout is not None else os.environ.get('HANNUN_CPU_WAIT_SECONDS', '1800'))
         resources.require(math.isfinite(self.timeout) and self.timeout > 0, 'CPU wait timeout must be positive and finite')
 
@@ -168,6 +169,9 @@ class CPUBudget:
             if stream.tell() > 4 * 1024**2:
                 stream.seek(0); stream.truncate()
             stream.write(json.dumps(record) + '\n'); stream.flush()
+        if self.github_actions:
+            timing = {name: value for name, value in record.items() if name != 'command'}
+            print('Native scheduler: ' + json.dumps(timing), flush=True)
 
     def pressure_sample(self, logical):
         # Called under the shared admission mutex; sample at most four times/s.
@@ -206,6 +210,9 @@ class CPUBudget:
             try:
                 with self.state() as entries: entries.append(entry)
                 started = time.monotonic()
+                if self.github_actions:
+                    self.event('queued', id=identifier, pid=os.getpid(), requested=self.requested,
+                               capacity=self.capacity, timeoutSeconds=self.timeout)
                 while True:
                     with self.state() as entries:
                         active = sum(e['jobs'] for e in entries)
@@ -225,6 +232,9 @@ class CPUBudget:
                             next(e for e in entries if e['id'] == identifier)['jobs'] = self.jobs
                             break
                     if time.monotonic() - started >= self.timeout:
+                        if self.github_actions:
+                            self.event('timeout', id=identifier, pid=os.getpid(),
+                                       waitedSeconds=time.monotonic() - started)
                         raise TimeoutError(f'CPU budget wait exceeded {self.timeout:g}s; compiler NOT RUN')
                     time.sleep(.1)
                 self.fd = owner.fileno()
