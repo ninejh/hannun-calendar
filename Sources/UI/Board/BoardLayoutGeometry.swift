@@ -6,6 +6,18 @@ enum BoardLayoutMetrics {
     static let padding: CGFloat = CGFloat(PanelStepProfile.padding)
     static let mediumBreakpoint: CGFloat = 1350, compactBreakpoint: CGFloat = 1250
     static let slotFocusWidth: CGFloat = 3
+
+    static func gridHandleFrame(in panel: CGRect, resizing: Bool) -> CGRect {
+        let size: CGFloat = 28
+        let inset = NativeSpace.xs
+        if resizing {
+            return CGRect(x: panel.maxX - inset - size, y: panel.maxY - inset - size, width: size, height: size)
+        }
+        // The move command is keyboard and accessibility only. Its focus ring fits beside the title in the grid gap.
+        let gap = CGFloat(GridGeometryProfile.gap)
+        let clearance = NativeSpace.xxs
+        return CGRect(x: panel.minX - gap, y: panel.minY + inset, width: gap - clearance, height: size)
+    }
 }
 struct BoardLayoutGeometry {
     var contentSize: CGSize = .zero

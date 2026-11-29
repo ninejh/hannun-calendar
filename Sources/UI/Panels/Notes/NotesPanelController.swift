@@ -1,10 +1,10 @@
 import AppKit
 
-enum NotesSaveState: Equatable { case saved, saving, failed, demo }
+enum NotesSaveState: Equatable { case saved, saving, failed, demo, retained }
 
 /// Stable notes surface. The shared editor owns native text Undo/IME/selection; Presentation
 /// owns coalescing and durability. Parking this controller never replaces either session.
-@MainActor final class NotesPanelController: PanelController {
+@MainActor final class NotesPanelController: PanelController, RetainedDraftPanel {
     let panelID: PanelID = .notes
     let surface: NotesPanelView
     var view: NSView { surface }
@@ -23,6 +23,9 @@ enum NotesSaveState: Equatable { case saved, saving, failed, demo }
     private var parked = false
     private var retrying = false
     private var notesFailure: AppFailure?
+    private var closeRetained: (@MainActor () -> Void)?
+    private var readOnlyRetained: RetainedDraftEntry?
+    private var copiedRetained = false
 
     init(context: BoardScreenContext) {
         self.context = context
@@ -38,7 +41,19 @@ enum NotesSaveState: Equatable { case saved, saving, failed, demo }
             if hidden { self.context.focus.unregister(owner: self); self.clearEditorCommand() } else { self.layout() }
         }
         surface.onAction = { [weak self] id in
-            guard id == "notes-retry", let self, !self.retrying else { return }
+            guard let self, !self.retrying else { return }
+            let model = self.context.presentation.retainedDraftModel
+            if id == "notes-closeKept" { self.closeRetained?(); return }
+            if id == "notes-saveKept" {
+                if let entry = self.readOnlyRetained, case .notes(let fields) = entry.fields {
+                    if RetainedDraftStatusView.writePlainText(fields.text) { self.copiedRetained = true; self.render() }
+                } else { _ = model?.saveRetainedNotes() }
+                return
+            }
+            if id == "notes-discardKept", let reference = model?.restoredNotes?.reference {
+                model?.onRequestDiscardRetainedDraft?(reference); return
+            }
+            guard id == "notes-retry" else { return }
             Task { @MainActor [weak self] in _ = await self?.retry() }
         }
         lifetime.own(context.presentation.subscribe { [weak self] change in
@@ -70,14 +85,33 @@ enum NotesSaveState: Equatable { case saved, saving, failed, demo }
         context.editors.textView.window?.makeFirstResponder(context.editors.textView)
     }
     func refresh() { render() }
+    func setRetainedTemporaryClose(_ close: (@MainActor () -> Void)?) { closeRetained = close }
+    func restoreRetainedDraft(_ entry: RetainedDraftEntry, from anchor: NSView) -> Bool {
+        guard let model = context.presentation.retainedDraftModel else { return false }
+        if model.restoredNotes?.reference != entry.reference {
+            guard model.restoreRetainedNotes(entry), case .notes(let fields) = entry.fields else { return false }
+            context.editors.replaceRetainedNotes(fields.text)
+        }
+        reveal(.scrollTo(FocusID("notes-input")))
+        return true
+    }
+    func showRetainedIssue(_ entry: RetainedDraftEntry, issue: RetainedDraftIssue) -> Bool {
+        guard context.presentation.retainedDraftModel?.restoredNotes?.reference == entry.reference else { return false }
+        readOnlyRetained = entry; copiedRetained = false
+        notesFailure = AppFailure(code: .boardConflict, field: .notes, messageKey: "retained.issue." + issue.rawValue)
+        render()
+        return true
+    }
     private func render() {
         guard !disposed, !rendering, !parked else { return }
         let state = context.presentation.state
+        if context.presentation.retainedDraftModel?.restoredNotes == nil { readOnlyRetained = nil; copiedRetained = false }
         let draft = state.drafts[.notes]?.textValue
         let pending = state.pending.contains { $0.affected.contains(.notes) }
         let unknown = state.pending.contains { $0.affected.contains(.notes) && $0.phase == .unknown }
         let failure = notesFailure
-        if unknown { saveState = .failed }
+        if context.presentation.retainedDraftModel?.restoredNotes != nil, !pending { saveState = .retained }
+        else if unknown { saveState = .failed }
         else if failure != nil, !retrying, !pending { saveState = .failed }
         else if draft != nil || pending || retrying { saveState = .saving }
         else if state.snapshot.storage == .demoMemory { saveState = .demo }
@@ -107,7 +141,13 @@ enum NotesSaveState: Equatable { case saved, saving, failed, demo }
         let titleX = max(inset, editLeading)
         let retryWidth = saveState == .failed ? min(usable / 3, (context.text("error.retry_action") as NSString).size(withAttributes: [.font: NativeFont.toolbar]).width + NativeSpace.lg) : 0
         let statusKey: String
-        switch saveState { case .saved: statusKey = "notes.saved"; case .saving: statusKey = "notes.saving"; case .failed: statusKey = "notes.retry"; case .demo: statusKey = "notes.demo_saved" }
+        switch saveState {
+        case .saved: statusKey = "notes.saved"
+        case .saving: statusKey = "notes.saving"
+        case .failed: statusKey = "notes.retry"
+        case .demo: statusKey = "notes.demo_saved"
+        case .retained: statusKey = "retained.unsaved"
+        }
         let status = context.text(statusKey)
         let statusWidth = min(usable / 2, (status as NSString).size(withAttributes: [.font: NativeFont.badge]).width + NativeSpace.sm)
         var items = [
@@ -127,7 +167,25 @@ enum NotesSaveState: Equatable { case saved, saving, failed, demo }
             errorHeight = NativeSize.toolbarHeight
             items.append(NativeRenderItem(id: "notes-error", rect: CGRect(x: inset, y: max(header, height - errorHeight - max(NativeSpace.xs, editBottom)), width: usable, height: errorHeight), label: context.text(failure.messageKey, values: failure.values), kind: .text, color: .danger))
         }
-        let contentTop = max(header, editLeading > 0 ? 32 : 0)
+        let retained = saveState == .retained
+        if retained {
+            let buttonWidth = usable / (closeRetained == nil ? 2 : 3)
+            items.append(NativeRenderItem(id: "notes-saveKept", rect: CGRect(x: inset, y: header, width: buttonWidth, height: NativeSize.compactTarget),
+                label: context.text(readOnlyRetained == nil ? "retained.notes.save" : "retained.copy"), kind: .button,
+                value: copiedRetained ? context.text("retained.copied") : nil, color: .accentBlue))
+            items.append(NativeRenderItem(id: "notes-discardKept", rect: CGRect(x: inset + buttonWidth, y: header, width: buttonWidth, height: NativeSize.compactTarget),
+                label: context.text("retained.discard"), kind: .button))
+            if closeRetained != nil {
+                items.append(NativeRenderItem(id: "notes-closeKept", rect: CGRect(x: inset + buttonWidth * 2, y: header, width: buttonWidth,
+                    height: NativeSize.compactTarget), label: context.text("retained.close"), kind: .button))
+            }
+        }
+        if retained, let failure = notesFailure {
+            errorHeight = NativeSize.toolbarHeight
+            items.append(NativeRenderItem(id: "notes-error", rect: CGRect(x: inset, y: max(header, height - errorHeight - max(NativeSpace.xs, editBottom)), width: usable, height: errorHeight),
+                label: context.text(failure.messageKey, values: failure.values), kind: .text, color: .danger))
+        }
+        let contentTop = max(header, editLeading > 0 ? 32 : 0) + (retained ? NativeSize.compactTarget : 0)
         scroll.frame = CGRect(x: inset, y: contentTop, width: usable, height: max(0, height - contentTop - errorHeight - max(editBottom, tiny ? metrics.bottomPadding : NativeSpace.md)))
         let editor = context.editors.textView
         let text = state.drafts[.notes]?.textValue?.text ?? state.snapshot.board.notes
@@ -137,6 +195,7 @@ enum NotesSaveState: Equatable { case saved, saving, failed, demo }
             if editor.superview === scroll.contentView { scroll.documentView = editor }
         }
         if editor.superview === scroll.contentView {
+            editor.isEditable = readOnlyRetained == nil
             context.editors.onCommand = { [weak self] key, command in
                 guard let self, key == .notes, !self.disposed, !self.parked, !self.surface.isHiddenOrHasHiddenAncestor,
                       self.context.editors.key == .notes, self.context.editors.textView.superview === self.scroll.contentView else { return false }

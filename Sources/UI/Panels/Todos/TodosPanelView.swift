@@ -1,15 +1,15 @@
 import AppKit
 
-/// Shared native text sessions for the two T-027 inline lists.
-@MainActor class TextListPanelView: EditingPanelView, NSTextFieldDelegate {
+/// Shared native text sessions for the Todos and Habits inline lists.
+@MainActor class TextListPanelView: EditingPanelView, NSTextFieldDelegate, RetainedDraftPanel {
     let isHabit: Bool
     let input: NativeTextField
     private var inputID = UUID()
     private(set) var editor: PanelEditingForm?
     private var editingID: UUID?
     private var formPending: UUID?
-    private var cachedEditor: PanelEditingForm?
-    private var cachedID: UUID?
+    private var retainedEditors: [UUID: PanelEditingForm] = [:]
+    private var editingNew = false
     private var inlineInputExpanded = false
     var titleKey: String { isHabit ? "habits.title" : "todo.title" }
     var placeholderKey: String { isHabit ? "habits.add_inline_placeholder" : "todo.add_placeholder" }
@@ -29,6 +29,8 @@ import AppKit
         if tinyRail && !inlineInputExpanded { return super.headerHeight }
         return super.headerHeight + (isCompactStep ? inputHeight : NativeSize.toolbarHeight) + NativeSpace.xs + inputEditOffset
     }
+    // Keep the Add row's margins available for layout drags.
+    override var menuHeaderHeight: CGFloat { headerRowHeight }
     override var headerExcludedRects: [CGRect] { input.isHidden ? [] : [input.frame] }
     var titleRect: CGRect {
         let width = isCompactStep && variant == .wide ? max(0, input.frame.minX - horizontalPadding) : max(0, bounds.width - horizontalPadding * 2 - (tinyRail ? NativeSize.compactTarget : 0))
@@ -94,10 +96,11 @@ import AppKit
     }
     func controlTextDidChange(_ notification: Notification) {
         let text = input.currentEditor() as? NSTextView
+        keepTitle(input.retainedText, id: inputID, creating: true)
         context.presentation.setDraft(draftKey(inputID), value: .text(TextDraft(text: input.stringValue, selection: text?.selectedRange() ?? NSRange(location: 0, length: 0), markedRange: text?.hasMarkedText() == true ? text?.markedRange() : nil)))
     }
     func controlTextDidBeginEditing(_ notification: Notification) {
-        if notification.object as? NativeTextField === input { context.focus.focus(inputFocusID) }
+        if notification.object as? NativeTextField === input { _ = input.retainedText; context.focus.focus(inputFocusID) }
     }
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         if textView.hasMarkedText() { return false }
@@ -118,11 +121,14 @@ import AppKit
         do { _ = try PanelDomain.apply(intent, to: snapshot.board, now: snapshot.clock.now, today: snapshot.clock.today) }
         catch { showStatus("error.validation"); return }
         statusKey = nil
+        let retained = keepTitle(text, id: id, creating: true)
         context.presentation.setDraft(draftKey(id), value: .text(TextDraft(text: text)))
         guard let handle = edit(intent) else { return }
+        retained?.begin(handle)
         input.stringValue = ""; inputID = UUID()
         Task { @MainActor [weak self] in
             let result = await handle.settled.value
+            retained?.finish(handle.id, receipt: result)
             guard let self else { return }
             if case .success = result { self.context.presentation.clearDraft(self.draftKey(id)) }
             else if case .failure(let failure, _) = result, failure.committed == .no, self.input.stringValue.isEmpty,
@@ -132,59 +138,154 @@ import AppKit
             self.render()
         }
     }
-    func openTextEditor(id: UUID, title: String) {
-        guard editor == nil else { return }
-        editingID = id
-        if cachedID == id, let cachedEditor {
-            editor = cachedEditor; self.cachedEditor = nil; cachedID = nil
-            cachedEditor.present(from: self); return
+    private func titleFields(_ title: String, id: UUID) -> RetainedDraftFields {
+        if isHabit { return .habit(.init(title: title)) }
+        if let current = snapshot.board.todos.first(where: { $0.id == id }),
+           case .todo(var fields) = current.retainedFields {
+            fields.title = title
+            return .todo(fields)
         }
-        if let cachedID { context.presentation.clearDraft(draftKey(cachedID)) }
-        cachedEditor?.dispose(); cachedEditor = nil; cachedID = nil
-        let text = context.presentation.state.drafts[draftKey(id)]?.textValue?.text ?? title
+        return .todo(.init(title: title, hasDueDate: false, dueText: "", intervalText: "1"))
+    }
+    @discardableResult private func keepTitle(_ text: String, id: UUID, creating: Bool, original: String = "") -> RetainedEditingSession? {
+        guard let model = context.presentation.retainedDraftModel else { return nil }
+        let key = draftKey(id)
+        let target: RetainedDraftTarget = creating ? .new(.init()) : .local(id: id)
+        let session = model.retainedForm(key) ?? RetainedEditingSession(id: id, target: target, fields: titleFields(original, id: id))
+        if case .todo(var fields) = session.fields {
+            fields.title = text
+            session.fields = .todo(fields)
+        } else {
+            session.fields = .habit(.init(title: text))
+        }
+        model.keepRetainedForm(session, for: key)
+        return session
+    }
+    func restoreRetainedDraft(_ entry: RetainedDraftEntry, from anchor: NSView) -> Bool {
+        guard entry.kind == (isHabit ? .habit : .todo), let title = entry.fields.title, editor == nil else { return false }
+        let id: UUID = if case .local(let id) = entry.target { id } else { entry.id }
+        openTextEditor(id: id, title: title, retained: entry, anchor: anchor)
+        return editor != nil
+    }
+    func showRetainedIssue(_ entry: RetainedDraftEntry, issue: RetainedDraftIssue) -> Bool {
+        guard let editor, let id = editingID,
+              context.presentation.retainedDraftModel?.retainedForm(draftKey(id))?.restored == entry.reference else { return false }
+        editor.showRetainedIssue(entry, issue: issue)
+        return true
+    }
+    func openTextEditor(id: UUID, title: String, retained entry: RetainedDraftEntry? = nil, anchor: NSView? = nil) {
+        guard editor == nil else { return }
+        let model = context.presentation.retainedDraftModel
+        if entry == nil, model?.reviewKeptDraft(.local(isHabit ? .habit : .todo, id)) == true { return }
+        let key = draftKey(id)
+        if let entry { model?.restoreRetainedForm(entry, for: key) }
+        let retainedSession = model?.retainedForm(key)
+        editingID = id
+        switch retainedSession?.target {
+        case .new?: editingNew = true
+        case .some: editingNew = false
+        case nil: editingNew = entry?.mode == .new
+        }
+        if entry == nil, let retained = retainedEditors.removeValue(forKey: id) {
+            editor = retained; retained.present(from: anchor ?? self); return
+        }
+        if !isHabit {
+            for retained in retainedEditors.values { retained.dispose() }
+            retainedEditors.removeAll()
+        }
+        let text = retainedSession?.captured?.fields.title ?? entry?.fields.title ?? context.presentation.state.drafts[key]?.textValue?.text ?? title
         let form = PanelEditingForm(context: context, id: panelPrefix + ".form", titleKey: titleKey, fields: [("title", isHabit ? "habits.field_name" : "todo.add_placeholder", text)])
         editor = form
+        if retainedSession == nil && entry == nil { keepTitle(text, id: id, creating: false, original: title) }
+        if let entry {
+            form.onDiscardKept = { [weak self, weak model] in
+                guard let self, self.formPending == nil else { return }
+                self.closeTextEditor()
+                if self.editor == nil { model?.onRequestDiscardRetainedDraft?(entry.reference) }
+            }
+        }
         form.onChange = { [weak self, weak form] in
             guard let self, let field = form?.fields["title"] else { return }
             let editor = field.currentEditor() as? NSTextView
+            self.keepTitle(field.retainedText, id: id, creating: self.editingNew, original: title)
             self.context.presentation.setDraft(self.draftKey(id), value: .text(TextDraft(text: field.stringValue, selection: editor?.selectedRange() ?? NSRange(location: 0, length: 0), markedRange: editor?.hasMarkedText() == true ? editor?.markedRange() : nil)))
         }
         form.onSave = { [weak self] in self?.saveTextEditor() }
         form.onClose = { [weak self] in self?.closeTextEditor() }
-        form.present(from: self)
+        form.present(from: anchor ?? self)
     }
     private func saveTextEditor() {
         guard formPending == nil, let id = editingID, let text = editor?.fields["title"]?.stringValue else { return }
-        let intent: PanelIntent = isHabit ? .updateHabit(id, text) : .updateTodo(id, TodoPatch(title: text))
+        let model = context.presentation.retainedDraftModel
+        let retained = keepTitle(text, id: id, creating: editingNew)
+        guard model?.canSaveRetained(retained) != false else { return }
+        let intent: PanelIntent
+        if editingNew { intent = isHabit ? .createHabit(id, text) : .createTodo(id, text) }
+        else { intent = isHabit ? .updateHabit(id, text) : .updateTodo(id, TodoPatch(title: text)) }
         do { _ = try PanelDomain.apply(intent, to: snapshot.board, now: snapshot.clock.now, today: snapshot.clock.today) }
         catch { editor?.errorKey = "error.validation"; editor?.refresh(); return }
-        guard let handle = edit(intent) else { return }; formPending = handle.id
-        Task { @MainActor [weak self] in
-            let receipt = await handle.settled.value
+        formPending = UUID()
+        submitEditor(intent, retained: retained, isCurrent: { [weak self] in self?.editingID == id }) { [weak self] result in
             guard let self else { return }
-            if case .success = receipt {
+            guard case .success(let handle) = result else {
                 self.formPending = nil
-                if self.editingID == id, self.editor?.fields["title"]?.stringValue == text {
-                    self.context.presentation.clearDraft(self.draftKey(id)); self.closeTextEditor()
+                if case .failure(let failure) = result, self.editingID == id {
+                    self.editor?.errorKey = failure.messageKey; self.editor?.refresh()
                 }
-            } else if case .failure(let failure, _) = receipt {
-                if failure.committed != .unknown { self.formPending = nil }
-                self.editor?.errorKey = failure.messageKey; self.editor?.refresh()
+                return
+            }
+            self.formPending = handle.id
+            Task { @MainActor [weak self] in
+                let receipt = await handle.settled.value
+                if self?.editingID == id { self?.refreshRetainedDraftCapture() }
+                model?.finishRetainedSave(retained, operation: handle.id, receipt: receipt)
+                guard let self else { return }
+                let active = self.editingID == id
+                let savedForm = active ? self.editor : self.retainedEditors[id]
+                if case .success = receipt {
+                    self.formPending = nil
+                    if active { self.editingNew = false }
+                    let key = self.draftKey(id)
+                    let currentText = savedForm?.fields["title"]?.stringValue ?? self.context.presentation.state.drafts[key]?.textValue?.text
+                    if retained?.isCurrentGenerationSaved != false, currentText == text {
+                        if active {
+                            self.closeTextEditor()
+                            guard self.editingID != id else { return }
+                        }
+                        self.retainedEditors.removeValue(forKey: id)?.dispose()
+                        self.context.presentation.clearDraft(key)
+                    }
+                } else if case .failure(let failure, _) = receipt {
+                    if failure.committed != .unknown { self.formPending = nil }
+                    savedForm?.errorKey = failure.messageKey; savedForm?.refresh()
+                }
             }
         }
     }
+    func refreshRetainedDraftCapture() {
+        if let id = editingID, let title = editor?.fields["title"]?.retainedText {
+            keepTitle(title, id: id, creating: editingNew)
+        }
+    }
     func closeTextEditor() {
-        guard let editor else { return }; editor.dismiss(); guard editor.superview == nil else { return }
-        cachedEditor?.dispose(); cachedEditor = editor; cachedID = editingID
-        self.editor = nil; editingID = nil
+        guard let editor, let id = editingID else { return }
+        refreshRetainedDraftCapture()
+        editor.dismiss(); guard editor.superview == nil else { return }
+        if !isHabit || context.presentation.state.drafts[draftKey(id)] != nil {
+            retainedEditors[id] = editor
+        } else { editor.dispose() }
+        self.editor = nil; editingID = nil; editingNew = false
     }
     override func editorVisibilityChanged(isHidden: Bool) {
         editor?.isHidden = isHidden
         if isHidden { context.focus.unregister(owner: input) }
     }
     override func dispose() {
+        refreshRetainedDraftCapture()
         context.focus.unregister(owner: input)
-        editor?.dispose(); editor = nil; cachedEditor?.dispose(); cachedEditor = nil; input.delegate = nil; super.dispose()
+        editor?.dispose(); editor = nil
+        for retained in retainedEditors.values { retained.dispose() }
+        retainedEditors.removeAll(); input.delegate = nil; super.dispose()
     }
 }
 

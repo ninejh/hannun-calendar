@@ -1,6 +1,6 @@
 import AppKit
 
-@MainActor final class SubscriptionsPanelView: EditingPanelView {
+@MainActor final class SubscriptionsPanelView: EditingPanelView, RetainedDraftPanel {
     private(set) var editor: PanelEditingForm?
     private var editingID: UUID?
     private var draftID: UUID?
@@ -8,6 +8,7 @@ import AppKit
     private var cachedEditor: PanelEditingForm?
     private var cachedID: UUID?
     private var creationID: UUID?
+    private var editBaselines: [UUID: SubscriptionInput] = [:]
     private var notificationRequests: Set<UUID> = []
     private var latestNotification: [UUID: UUID] = [:]
     private var deniedPreference = false
@@ -32,15 +33,36 @@ import AppKit
     private var unitWidth: CGFloat {
         (unitLabel as NSString).size(withAttributes: NativeFont.attributes(font: NativeFont.primary, color: .labelColor)).width + NativeSpace.lg
     }
-    private var unitInContent: Bool { totalWidth + unitWidth > bounds.width - horizontalPadding * 2 }
-    private var totalOnSecondRow: Bool {
-        let available = bounds.width - horizontalPadding * 2
-        if totalWidth + unitWidth + NativeSize.compactTarget * 3 > available { return true }
-        guard let placement, placement.editLeading > horizontalPadding else { return false }
-        let titleWidth = ceil((context.text("sub.title") as NSString).size(withAttributes: [.font: NativeFont.sectionHead]).width) + NativeSpace.sm * 2
-        return available - totalWidth - unitWidth - NativeSize.compactTarget - (placement.editLeading - horizontalPadding) < titleWidth
+    private var availableWidth: CGFloat { max(0, bounds.width - horizontalPadding * 2) }
+    private var headerEditInset: CGFloat { max(0, (placement?.editLeading ?? 0) - horizontalPadding) }
+    private var titleWidthNeeded: CGFloat {
+        let measured = (context.text("sub.title") as NSString).size(withAttributes: [.font: NativeFont.sectionHead]).width
+        return max(NativeSize.compactTarget * 2, ceil(measured) + NativeSpace.lg)
     }
-    private var totalRowHeight: CGFloat { totalOnSecondRow ? NativeSize.compactTarget : 0 }
+    private var widthBesideTotal: CGFloat { max(0, min(unitWidth, availableWidth - totalWidth)) }
+    private var widthBesideTitle: CGFloat { max(0, availableWidth - headerEditInset - titleWidthNeeded - NativeSize.compactTarget) }
+    private var totalOnSecondRow: Bool { widthBesideTitle < totalWidth + unitWidth }
+    private var heightBesideTotal: CGFloat {
+        guard widthBesideTotal < unitWidth else { return NativeSize.compactTarget }
+        let width = max(1, widthBesideTotal - NativeSpace.lg)
+        let height = (unitLabel as NSString).boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin], attributes: wrappedUnitAttributes(color: .labelColor, rowHeight: NativeSize.compactTarget)).height
+        return max(NativeSize.compactTarget, ceil(height))
+    }
+    private var unitOnTitleRow: Bool {
+        guard totalOnSecondRow else { return false }
+        let contentRow = stepMetrics.listRow?.height ?? NativeSize.toolbarHeight
+        let bottom = max(super.bottomInset, placement?.editBottom ?? 0)
+        let summaryRoom = max(NativeSize.compactTarget, bounds.height - super.headerHeight - NativeSpace.xxs - bottom - contentRow)
+        return heightBesideTotal > summaryRoom
+    }
+    private var totalRowHeight: CGFloat {
+        guard totalOnSecondRow else { return 0 }
+        return unitOnTitleRow ? NativeSize.compactTarget : heightBesideTotal
+    }
+    private func wrappedUnitAttributes(color: NSColor, rowHeight: CGFloat) -> [NSAttributedString.Key: Any] {
+        NativeFont.attributes(font: NativeFont.toolbar, color: color, lineHeight: min(rowHeight, NativeSize.compactTarget) / 2, truncation: .byWordWrapping)
+    }
     private var partialHeight: CGFloat {
         partialMessage.isEmpty ? 0 : isCompactStep ? EditingPanelCanvas.wrappedHeight(partialMessage, width: bounds.width - horizontalPadding * 2) : NativeSize.toolbarHeight * 2
     }
@@ -98,8 +120,10 @@ import AppKit
         } else { partialMessage = context.text("sub.fx_pending", values: ["0": missing]) }
         let currencies = Set(snapshot.board.subscriptions.map(\.currency))
         let pairs = snapshot.external.rates.entries.filter { currencies.contains($0.currency) }.sorted { $0.currency < $1.currency }
-        let formatter = DateFormatter(); formatter.locale = Locale(identifier: snapshot.environment.localeIdentifier)
-        formatter.timeZone = TimeZone(identifier: snapshot.clock.timeZone); formatter.dateStyle = .short; formatter.timeStyle = .short
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: snapshot.board.settings.language == .ko ? "ko_KR" : "en_US")
+        formatter.timeZone = TimeZone(identifier: snapshot.clock.timeZone) ?? .current
+        formatter.dateStyle = .short; formatter.timeStyle = .short
         rateDetails = pairs.map { pair in
             pair.currency + "/KRW " + pair.krwPerUnit + " · " + context.text("sub.fx_rate_date", values: ["date": pair.rateDate.description]) + " · " +
             context.text("sub.fx_fetched_at", values: ["time": formatter.string(from: pair.fetchedAt.date)])
@@ -119,19 +143,27 @@ import AppKit
         editor?.refresh()
     }
     override func layoutContent() {
-        let width = max(0, bounds.width - horizontalPadding * 2)
+        let width = availableWidth
         let label = totalLabel
         let details = summary.byCurrency.map { Self.money($0.monthlyAmount, currency: $0.currency, locale: snapshot.environment.localeIdentifier) }.joined(separator: " + ")
+        let separateTotal = totalOnSecondRow
+        let totalY = separateTotal ? super.headerHeight : headerItemY
+        let totalHeight = separateTotal ? totalRowHeight : headerItemHeight
         let totalWidth = min(width, self.totalWidth)
-        let unitWidth = min(width, self.unitWidth)
-        let titleWidth = max(0, width - (totalOnSecondRow ? (unitInContent ? unitWidth : 0) : totalWidth + unitWidth) - NativeSize.compactTarget)
+        let unitAboveTotal = unitOnTitleRow
+        let unitWidth = unitAboveTotal ? min(self.unitWidth, widthBesideTitle) : widthBesideTotal
+        let summaryWidthInHeader = separateTotal ? (unitAboveTotal ? unitWidth : 0) : totalWidth + unitWidth
+        let titleWidth = max(0, width - summaryWidthInHeader - NativeSize.compactTarget)
+        let totalX = bounds.width - horizontalPadding - totalWidth - (separateTotal ? 0 : NativeSize.compactTarget)
+        let unitX = unitAboveTotal ? bounds.width - horizontalPadding - NativeSize.compactTarget - unitWidth : separateTotal ? horizontalPadding : totalX - unitWidth
+        let unitY = unitAboveTotal ? headerItemY : totalY
+        let unitHeight = unitAboveTotal ? headerItemHeight : totalHeight
         var header = [
             NativeRenderItem(id: "subscriptions.title", rect: CGRect(x: horizontalPadding, y: headerItemY, width: titleWidth, height: headerItemHeight), label: context.text("sub.title"), kind: .text),
             NativeRenderItem(id: "subscriptions.add", rect: CGRect(x: bounds.width - horizontalPadding - NativeSize.compactTarget, y: headerItemY, width: NativeSize.compactTarget, height: headerItemHeight), label: context.text("sub.add_btn"), kind: .button),
-            NativeRenderItem(id: "subscriptions.total", rect: CGRect(x: bounds.width - horizontalPadding - totalWidth - (totalOnSecondRow ? 0 : NativeSize.compactTarget), y: totalOnSecondRow ? super.headerHeight : headerItemY, width: totalWidth, height: totalOnSecondRow ? totalRowHeight : headerItemHeight), label: label, kind: .text, value: unitLabel + (details.isEmpty ? "" : " · " + details))
+            NativeRenderItem(id: "subscriptions.total", rect: CGRect(x: totalX, y: totalY, width: totalWidth, height: totalHeight), label: label, kind: .text, value: unitLabel + (details.isEmpty ? "" : " · " + details)),
+            NativeRenderItem(id: "subscriptions.unit", rect: CGRect(x: unitX, y: unitY, width: unitWidth, height: unitHeight), label: unitLabel, kind: .text, color: .textSecondary)
         ]
-        let unitX = unitInContent ? bounds.width - horizontalPadding - NativeSize.compactTarget - unitWidth : (totalOnSecondRow ? horizontalPadding : bounds.width - horizontalPadding - NativeSize.compactTarget - totalWidth - unitWidth)
-        header.append(NativeRenderItem(id: "subscriptions.unit", rect: CGRect(x: unitX, y: totalOnSecondRow && !unitInContent ? super.headerHeight : headerItemY, width: unitWidth, height: totalOnSecondRow && !unitInContent ? totalRowHeight : headerItemHeight), label: unitLabel, kind: .text, color: .textSecondary))
         if !scrollsSupplement, !partialMessage.isEmpty { header.append(NativeRenderItem(id: "subscriptions.partial", rect: CGRect(x: horizontalPadding, y: super.headerHeight + totalRowHeight, width: width, height: partialHeight), label: partialMessage, kind: .text, color: .textQuiet)) }
         if !scrollsSupplement, !rateDetails.isEmpty { header.append(NativeRenderItem(id: "subscriptions.credit", rect: CGRect(x: horizontalPadding, y: bounds.height - bottomInset, width: width, height: bottomInset), label: rateDetails, kind: .button, color: .textQuiet)) }
         updateHeader(header + statusItems())
@@ -205,6 +237,11 @@ import AppKit
         return formatter.string(from: value).map { currency == "KRW" ? $0 : currency + " " + $0 } ?? currency + " " + amount
     }
     override func paint(_ item: NativeRenderItem) {
+        if item.id == "subscriptions.unit", item.rect.width < unitWidth {
+            (item.label as NSString).draw(with: item.rect.insetBy(dx: NativeSpace.sm, dy: 0), options: [.usesLineFragmentOrigin],
+                                          attributes: wrappedUnitAttributes(color: theme.color(item.color), rowHeight: item.rect.height))
+            return
+        }
         if item.id == "subscriptions.total", summaryFont != NativeFont.primary {
             var background = item; background.label = ""; super.paint(background)
             let height = summaryFont.pointSize * 1.4
@@ -236,82 +273,184 @@ import AppKit
             self.render()
         }
     }
-    func openEditor(id: UUID?) {
+    func restoreRetainedDraft(_ entry: RetainedDraftEntry, from anchor: NSView) -> Bool {
+        guard entry.kind == .subscription, editor == nil else { return false }
+        let id: UUID? = if case .local(let id) = entry.target { id } else { nil }
+        openEditor(id: id, retained: entry, anchor: anchor)
+        return editor != nil
+    }
+    func showRetainedIssue(_ entry: RetainedDraftEntry, issue: RetainedDraftIssue) -> Bool {
+        guard let editor, let draftID,
+              context.presentation.retainedDraftModel?.retainedForm(.subscription(draftID))?.restored == entry.reference else { return false }
+        editor.showRetainedIssue(entry, issue: issue)
+        return true
+    }
+    func openEditor(id: UUID?, retained entry: RetainedDraftEntry? = nil, anchor: NSView? = nil) {
         if editor != nil { return }
+        let model = context.presentation.retainedDraftModel
+        if entry == nil, let id, model?.reviewKeptDraft(.local(.subscription, id)) == true { return }
         let existing = id.flatMap { id in snapshot.board.subscriptions.first { $0.id == id } }
         guard id == nil || existing != nil else { return }
-        let key = id ?? creationID ?? UUID(); editingID = id; draftID = key
+        let key = id ?? entry?.id ?? creationID ?? UUID(); editingID = id; draftID = key
         if id == nil { creationID = key }
-        if cachedID == key, let cachedEditor {
+        if entry == nil, cachedID == key, let cachedEditor {
             editor = cachedEditor; self.cachedEditor = nil; cachedID = nil
             cachedEditor.present(from: self); return
         }
-        // A settled create may have newer unsaved edits; those now belong to its saved record.
-        if let cachedID, !snapshot.board.subscriptions.contains(where: { $0.id == cachedID }) {
-            context.presentation.clearDraft(.subscription(cachedID))
-        }
-        cachedEditor?.dispose(); cachedEditor = nil; cachedID = nil
+        releaseCachedEditor()
         let stored: SubscriptionInput?
         if case .subscription(let input) = context.presentation.state.drafts[.subscription(key)] { stored = input } else { stored = nil }
-        let input = stored ?? SubscriptionInput(id: key, name: existing?.name ?? "", nextDate: existing?.nextDate ?? snapshot.clock.today,
-                                               cycle: existing?.cycle ?? .monthly, amount: existing?.amount ?? "", currency: existing?.currency ?? "KRW", paymentMemo: existing?.paymentMemo ?? "")
+        let original = SubscriptionInput(id: key, name: existing?.name ?? "", nextDate: existing?.nextDate ?? snapshot.clock.today,
+                                         cycle: existing?.cycle ?? .monthly, amount: existing?.amount ?? "", currency: existing?.currency ?? "KRW", paymentMemo: existing?.paymentMemo ?? "")
+        if editBaselines[key] == nil { editBaselines[key] = original }
+        let target: RetainedDraftTarget = id.map { .local(id: $0) } ?? .new(.init(day: original.nextDate))
+        if let entry { model?.restoreRetainedForm(entry, for: .subscription(key)) }
+        let previous = model?.retainedForm(.subscription(key))
+        let input: SubscriptionInput
+        if case .subscription(let values)? = previous?.captured?.fields ?? entry?.fields {
+            input = SubscriptionInput(id: key, name: values.name, nextDate: values.nextDate, cycle: values.cycle,
+                                      amount: values.amount, currency: values.currency, paymentMemo: values.paymentMemo)
+        } else { input = stored ?? original }
+        let retained = previous ?? RetainedEditingSession(id: key, target: target, fields: original.retainedFields)
+        model?.keepRetainedForm(retained, for: .subscription(key))
         let form = PanelEditingForm(context: context, id: "subscription.form", titleKey: id == nil ? "sub.add_btn" : "sub.edit_btn",
                                     fields: [("name", "sub.field_name", input.name), ("amount", "sub.field_amount_only", input.amount), ("memo", "sub.field_memo", input.paymentMemo)], day: input.nextDate)
         editor = form; form.cycle = input.cycle; form.currency = input.currency
         form.noticeKey = id == nil ? "sub.notify_after_add" : nil
         form.onClose = { [weak self] in self?.closeEditor() }
-        form.onChange = { [weak self] in guard let self, let input = self.formInput else { return }; self.context.presentation.setDraft(.subscription(input.id), value: .subscription(input)) }
+        if let entry {
+            form.onDiscardKept = { [weak self, weak model] in
+                guard let self, self.formPending == nil else { return }
+                self.closeEditor()
+                if self.editor == nil { model?.onRequestDiscardRetainedDraft?(entry.reference) }
+            }
+        }
+        form.onChange = { [weak self, weak form] in
+            guard let self, let form, let input = self.formInput else { return }
+            if let committed = self.subscriptionInput(from: form, id: key, committedOnly: true) { retained.fields = committed.retainedFields }
+            self.context.presentation.setDraft(.subscription(input.id), value: .subscription(input))
+        }
         form.onSave = { [weak self] in self?.saveForm() }
-        form.present(from: self)
+        form.present(from: anchor ?? self)
     }
     private var formInput: SubscriptionInput? {
         guard let editor, let id = draftID else { return nil }
         return subscriptionInput(from: editor, id: id)
     }
-    private func subscriptionInput(from form: PanelEditingForm, id: UUID) -> SubscriptionInput? {
+    private func subscriptionInput(from form: PanelEditingForm, id: UUID, committedOnly: Bool = false) -> SubscriptionInput? {
         guard let day = form.datePicker?.day else { return nil }
-        return SubscriptionInput(id: id, name: form.fields["name"]?.stringValue ?? "", nextDate: day, cycle: form.cycle,
-                                 amount: form.fields["amount"]?.stringValue ?? "", currency: form.currency, paymentMemo: form.fields["memo"]?.stringValue ?? "")
+        func value(_ key: String) -> String {
+            guard let field = form.fields[key] else { return "" }
+            return committedOnly ? field.retainedText : field.stringValue
+        }
+        return SubscriptionInput(id: id, name: value("name"), nextDate: day, cycle: form.cycle,
+                                 amount: value("amount"), currency: form.currency, paymentMemo: value("memo"))
     }
     private func saveForm() {
         guard formPending == nil, let input = formInput else { return }
+        let model = context.presentation.retainedDraftModel
+        let retained = model?.retainedForm(.subscription(input.id))
+        retained?.fields = input.retainedFields
+        guard model?.canSaveRetained(retained) != false else { return }
         let creating = editingID == nil
-        let intent: PanelIntent = editingID.map { .updateSubscription($0, SubscriptionPatch(name: input.name, nextDate: input.nextDate, cycle: input.cycle, amount: input.amount, currency: input.currency, paymentMemo: input.paymentMemo)) } ?? .createSubscription(input)
+        let intent: PanelIntent
+        if let id = editingID {
+            guard let original = editBaselines[id] else { return }
+            // Compare to the form's starting values so rollover and other background
+            // updates do not turn untouched controls into intentional edits.
+            let patch = SubscriptionPatch(
+                name: input.name == original.name ? nil : input.name,
+                nextDate: input.nextDate == original.nextDate ? nil : input.nextDate,
+                cycle: input.cycle == original.cycle ? nil : input.cycle,
+                amount: input.amount == original.amount ? nil : input.amount,
+                currency: input.currency == original.currency ? nil : input.currency,
+                paymentMemo: input.paymentMemo == original.paymentMemo ? nil : input.paymentMemo
+            )
+            guard !patch.isEmpty else {
+                if let reference = retained?.restored { model?.settleKeptDraft(reference, resolution: .saved) }
+                finishSavedForm(input); return
+            }
+            intent = .updateSubscription(id, patch)
+        } else { intent = .createSubscription(input) }
         do { _ = try PanelDomain.apply(intent, to: snapshot.board, now: snapshot.clock.now, today: snapshot.clock.today) }
         catch { editor?.errorKey = "error.validation"; editor?.refresh(); return }
-        guard let handle = edit(intent) else { return }; formPending = handle.id
-        Task { @MainActor [weak self] in
-            let receipt = await handle.settled.value
+        formPending = UUID()
+        submitEditor(intent, retained: retained, isCurrent: { [weak self] in self?.draftID == input.id }) { [weak self] result in
             guard let self else { return }
-            switch receipt {
-            case .success:
+            guard case .success(let handle) = result else {
                 self.formPending = nil
-                if creating {
-                    if self.creationID == input.id { self.creationID = nil }
-                    if self.draftID == input.id { self.editingID = input.id }
+                if case .failure(let failure) = result, self.draftID == input.id {
+                    self.editor?.errorKey = failure.messageKey; self.editor?.refresh()
                 }
-                if self.formInput == input {
-                    self.context.presentation.clearDraft(.subscription(input.id)); self.closeEditor()
-                    self.cachedEditor?.dispose(); self.cachedEditor = nil; self.cachedID = nil
-                } else if creating, self.cachedID == input.id, let cached = self.cachedEditor,
-                          self.subscriptionInput(from: cached, id: input.id) == input {
-                    self.context.presentation.clearDraft(.subscription(input.id))
-                    cached.dispose(); self.cachedEditor = nil; self.cachedID = nil
-                }
-            case .failure(let failure, _):
-                if failure.committed != .unknown { self.formPending = nil }
-                self.editor?.errorKey = failure.messageKey; self.editor?.refresh()
+                return
             }
-            self.render()
+            self.formPending = handle.id
+            Task { @MainActor [weak self] in
+                let receipt = await handle.settled.value
+                if self?.draftID == input.id { self?.refreshRetainedDraftCapture() }
+                model?.finishRetainedSave(retained, operation: handle.id, receipt: receipt)
+                guard let self else { return }
+                switch receipt {
+                case .success:
+                    self.formPending = nil
+                    if creating {
+                        if self.creationID == input.id { self.creationID = nil }
+                        if self.draftID == input.id { self.editingID = input.id }
+                    }
+                    if self.editBaselines[input.id] != nil { self.editBaselines[input.id] = input }
+                    if retained?.isCurrentGenerationSaved != false { self.finishSavedForm(input) }
+                case .failure(let failure, _):
+                    if failure.committed != .unknown { self.formPending = nil }
+                    let form = self.draftID == input.id ? self.editor : self.cachedID == input.id ? self.cachedEditor : nil
+                    form?.errorKey = failure.messageKey; form?.refresh()
+                }
+                self.render()
+            }
+        }
+    }
+    private func finishSavedForm(_ input: SubscriptionInput) {
+        if formInput == input { closeEditor() }
+        guard draftID != input.id else { return }
+        if cachedID == input.id, let cachedEditor {
+            guard subscriptionInput(from: cachedEditor, id: input.id) == input else { return }
+            context.presentation.clearDraft(.subscription(input.id))
+            releaseCachedEditor()
+        } else if case .subscription(let retained) = context.presentation.state.drafts[.subscription(input.id)], retained == input {
+            context.presentation.clearDraft(.subscription(input.id))
+            editBaselines.removeValue(forKey: input.id)
+        }
+    }
+    private func releaseCachedEditor() {
+        if let cachedID, context.presentation.state.drafts[.subscription(cachedID)] == nil,
+           context.presentation.retainedDraftModel?.retainedForm(.subscription(cachedID))?.captured == nil {
+            editBaselines.removeValue(forKey: cachedID)
+        }
+        cachedEditor?.dispose(); cachedEditor = nil; cachedID = nil
+    }
+    func refreshRetainedDraftCapture() {
+        if let editor, let draftID,
+           let form = context.presentation.retainedDraftModel?.retainedForm(.subscription(draftID)),
+           let fields = subscriptionInput(from: editor, id: draftID, committedOnly: true)?.retainedFields {
+            form.fields = fields
         }
     }
     func closeEditor() {
         guard let editor else { return }
+        refreshRetainedDraftCapture()
         editor.dismiss()
         guard editor.superview == nil else { return }
-        cachedEditor?.dispose(); cachedEditor = editor; cachedID = draftID
+        releaseCachedEditor(); cachedEditor = editor; cachedID = draftID
         self.editor = nil; editingID = nil; draftID = nil
     }
     override func editorVisibilityChanged(isHidden: Bool) { editor?.isHidden = isHidden }
-    override func dispose() { editor?.dispose(); editor = nil; cachedEditor?.dispose(); cachedEditor = nil; super.dispose() }
+    override func dispose() {
+        refreshRetainedDraftCapture()
+        editor?.dispose(); editor = nil; releaseCachedEditor(); editBaselines.removeAll(); super.dispose()
+    }
+}
+
+private extension SubscriptionInput {
+    var retainedFields: RetainedDraftFields {
+        .subscription(.init(name: name, nextDate: nextDate, cycle: cycle, amount: amount, currency: currency, paymentMemo: paymentMemo))
+    }
 }

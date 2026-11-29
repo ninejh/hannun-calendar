@@ -35,6 +35,10 @@ struct EventRecord: Equatable, Sendable {
         EventDraft(title: item.title, start: item.start, end: item.end, allDay: item.allDay,
                    calendarID: item.calendarID, location: item.location, notes: item.notes)
     }
+
+    func matchesRetainedOccurrence(_ source: RetainedEventSource) -> Bool {
+        item.itemIdentifier == source.itemID && occurrenceDate.map(Instant.init(date:)) == source.occurrence
+    }
 }
 enum EventRecurrenceFrequency: String, Sendable { case daily, weekly, monthly, yearly }
 enum EventRecurrenceEnd: Equatable, Sendable { case never, onDate(DateOnly) }
@@ -101,6 +105,7 @@ protocol CalendarWorkerProtocol: Sendable {
     func requestAccess() async throws -> Bool
     func snapshot(ranges: [QueryRange], refreshSources: Bool) async throws -> CalendarSnapshot
     func current(_ original: EventRecord, checkVersion: Bool) async throws -> EventRecord
+    func retainedSource(_ source: RetainedEventSource) async throws -> EventRecord
     func save(_ draft: EventDraft, original: EventRecord?) async throws -> EventRecord
     func removeCreated(_ original: EventRecord) async throws
     func deleteEvent(_ original: EventRecord) async throws
@@ -109,6 +114,9 @@ protocol CalendarWorkerProtocol: Sendable {
 // Existing adapters without deletion support fail closed; deletion is never an undo alias.
 extension CalendarWorkerProtocol {
     func deleteEvent(_ original: EventRecord) async throws { throw NativeFailure(code: "CALENDAR_UNAVAILABLE") }
+    func retainedSource(_ source: RetainedEventSource) async throws -> EventRecord {
+        throw AppFailure(code: .calendarUnavailable)
+    }
 }
 
 /// EKEvent, EKCalendar and the store never leave this actor.
@@ -179,6 +187,41 @@ actor CalendarWorker: CalendarWorkerProtocol {
         let current = Self.record(event)
         if checkVersion && current.version != original.version { throw NativeFailure(code: "EVENT_CONFLICT") }
         return current
+    }
+
+    func retainedSource(_ source: RetainedEventSource) throws -> EventRecord {
+        guard authorization().authorized else { throw AppFailure(code: .calendarUnavailable) }
+        store.refreshSourcesIfNecessary()
+        var records: [EventRecord] = []
+        if let occurrence = source.occurrence {
+            // The record ID contains the prior effective start, which may differ for a detached occurrence.
+            let prefix = "\(source.calendarID)|\(source.itemID)|"
+            guard source.recordID.hasPrefix(prefix),
+                  let start = TimeInterval(source.recordID.dropFirst(prefix.count)), start.isFinite,
+                  abs(start) < 400_000_000_000 else { throw AppFailure(code: .calendarUnavailable) }
+            let dates = [Date(timeIntervalSinceReferenceDate: start), occurrence.date].sorted()
+            let ranges = if dates[1].timeIntervalSince(dates[0]) < 172800 {
+                [QueryRange(start: dates[0].addingTimeInterval(-86400), end: dates[1].addingTimeInterval(86400))]
+            } else {
+                dates.map { QueryRange(start: $0.addingTimeInterval(-86400), end: $0.addingTimeInterval(86400)) }
+            }
+            for range in ranges {
+                let query = store.predicateForEvents(withStart: range.start, end: range.end, calendars: nil)
+                let matches = store.events(matching: query).filter { event in
+                    event.calendarItemIdentifier == source.itemID && event.status != .canceled &&
+                    event.occurrenceDate.map(Instant.init(date:)) == occurrence
+                }.map(Self.record)
+                records += matches.filter { !records.contains($0) }
+            }
+        } else if let event = store.calendarItem(withIdentifier: source.itemID) as? EKEvent,
+                  event.status != .canceled {
+            // The direct EventKit lookup can return the first occurrence of a series.
+            guard !event.hasRecurrenceRules, !event.isDetached else { throw AppFailure(code: .calendarUnavailable) }
+            records = [Self.record(event)]
+        }
+        guard authorization().authorized else { throw AppFailure(code: .calendarUnavailable) }
+        return try CalendarService.matchRetainedSource(source, in: records,
+            sourceAvailable: store.calendar(withIdentifier: source.calendarID) != nil)
     }
     func save(_ draft: EventDraft, original: EventRecord?) throws -> EventRecord {
         guard authorization().authorized else { throw NativeFailure(code: "CALENDAR_PERMISSION") }
@@ -385,6 +428,30 @@ final class CalendarService: ObservableObject {
         return NativeFailure(code: access.denied ? "CALENDAR_PERMISSION" : "CALENDAR_UNAVAILABLE", retryable: !access.denied)
     }
     func find(_ id: String) -> EventRecord? { records.first { $0.id == id } ?? retained[id] }
+    func lookupRetainedSource(_ source: RetainedEventSource) async throws -> EventRecord {
+        guard source.provider == (demo ? .synthetic : .eventKit),
+              !source.calendarID.isEmpty, !source.itemID.isEmpty, !source.recordID.isEmpty else {
+            throw AppFailure(code: .calendarUnavailable)
+        }
+        if let worker { return try await worker.retainedSource(source) }
+        guard demo, authorized, error == nil else { throw AppFailure(code: .calendarUnavailable) }
+        return try Self.matchRetainedSource(source, in: records,
+            sourceAvailable: calendars.contains(where: { $0.id == source.calendarID }))
+    }
+    nonisolated static func matchRetainedSource(_ source: RetainedEventSource, in records: [EventRecord],
+                                               sourceAvailable: Bool) throws -> EventRecord {
+        let matching = records.filter { $0.matchesRetainedOccurrence(source) }
+        let exact = matching.filter { $0.item.calendarID == source.calendarID && $0.id == source.recordID }
+        if exact.count == 1, let record = exact.first { return record }
+        guard matching.count <= 1 else { throw AppFailure(code: .calendarUnavailable) }
+        guard let record = matching.first else {
+            throw AppFailure(code: sourceAvailable ? .eventNotFound : .calendarUnavailable)
+        }
+        guard record.item.calendarID == source.calendarID else {
+            throw AppFailure(code: .eventConflict, messageKey: "retained.issue.moved")
+        }
+        throw AppFailure(code: .eventConflict)
+    }
     func current(_ original: EventRecord, checkVersion: Bool) async throws -> EventRecord {
         if let worker {
             let fresh = try await worker.current(original, checkVersion: checkVersion)

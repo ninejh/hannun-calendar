@@ -90,6 +90,7 @@ struct PresentationToast: Sendable {
     var values: [String: String] = [:]
     var continuousDeadlineMilliseconds: Int64
     var undoable: Bool
+    var showsUndoAction = false
 }
 struct PresentationState: Sendable {
     /// Authoritative snapshot with the ordered optimistic projection applied. Never save this whole value.
@@ -104,6 +105,7 @@ struct PresentationState: Sendable {
 struct PresentationFeedback: Sendable {
     var messageKey: String
     var values: [String: String] = [:]
+    var showsUndoAction = false
 }
 enum UserIntent: Sendable {
     case command(BoardCommand, feedback: PresentationFeedback? = nil)
@@ -112,7 +114,7 @@ enum UserIntent: Sendable {
     case previewStep(PanelSizeStep), commitStepPreview, cancelStepPreview
     case undo, retry(UUID), reconcile(UUID)
     case selectDay(DateOnly), movePeriod(Int), setMode(DisplayMode), searchQuery(String), overlayOpen(OverlayRoute?), followToday
-    case revealAgenda(DateOnly, PresentationAnchor?)
+    case revealAgenda(DateOnly, PresentationAnchor?, presentsFallback: Bool = true)
 }
 @MainActor protocol BoardPresentation: AnyObject {
     var state: PresentationState { get }

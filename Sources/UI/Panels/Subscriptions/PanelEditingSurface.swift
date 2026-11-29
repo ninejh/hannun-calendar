@@ -1,6 +1,6 @@
 import AppKit
 
-/// T-027's row typography stays on the shared kit's paint/AX/hit geometry.
+/// Custom row typography uses the shared UI kit's geometry for painting, accessibility, and hit testing.
 @MainActor final class EditingPanelCanvas: NativeCanvasView {
     var displayText: [String: String] = [:]
     var fonts: [String: NSFont] = [:]
@@ -114,6 +114,7 @@ import AppKit
     var view: NSView { self }
     private var parked = false
     var headerHeight: CGFloat { headerRowHeight }
+    var menuHeaderHeight: CGFloat { headerHeight }
     var bottomInset: CGFloat { isCompactStep ? stepMetrics.bottomPadding : NativeSpace.md }
     var headerExcludedRects: [CGRect] { [] }
     init(context: BoardScreenContext) {
@@ -215,7 +216,7 @@ import AppKit
         update(items: items.map { item in
             guard item.id == panelPrefix + ".title" else { return item }
             return NativePanelHeader.decorate(item, geometry: PanelHeaderGeometry(slot: slot, titleRect: item.rect,
-                headerRect: CGRect(x: 0, y: 0, width: bounds.width, height: headerHeight), excludedRects: excluded, actionLabel: context.text("slot_menu.title")))
+                headerRect: CGRect(x: 0, y: 0, width: bounds.width, height: menuHeaderHeight), excludedRects: excluded, actionLabel: context.text("slot_menu.title")))
         })
     }
     func statusItems() -> [NativeRenderItem] {
@@ -290,6 +291,19 @@ import AppKit
         operationFailure = nil; lastOperationID = nil; statusKey = key; render()
     }
     @discardableResult func edit(_ intent: PanelIntent) -> OperationHandle? { send(.edit(.panel(intent), undoable: true)) }
+    func submitEditor(_ intent: PanelIntent, retained: RetainedEditingSession?, isCurrent: @escaping @MainActor () -> Bool,
+                      complete: @escaping @MainActor (Result<OperationHandle, AppFailure>) -> Void) {
+        guard let retained, retained.needsCreateMark, let model = context.presentation.retainedDraftModel else {
+            if let handle = edit(intent) {
+                retained?.begin(handle); complete(.success(handle))
+            } else { complete(.failure(context.presentation.state.lastError ?? AppFailure(code: .busyRetry))) }
+            return
+        }
+        Task {
+            let result = await model.admitRetainedCreate(retained, command: .edit(.panel(intent), undoable: true), isCurrent: isCurrent)
+            complete(result)
+        }
+    }
     func menu(entries: [NativeMenuEntry], action: @escaping @MainActor (String) -> Void) -> NSMenu {
         retainedMenu?.dispose(); let next = NativeMenu(items: entries, onSelect: action); retainedMenu = next
         return next.menu
@@ -325,9 +339,13 @@ import AppKit
     var onSave: (@MainActor () -> Void)?
     var onClose: (@MainActor () -> Void)?
     var onChange: (@MainActor () -> Void)?
+    var onDiscardKept: (@MainActor () -> Void)?
+    private var readOnlyRetained: RetainedDraftEntry?
+    private var copiedRetained = false
     private var labels: [(String, String)] = []
     private var retainedMenu: NativeMenu?
     private var selections: [String: NSRange] = [:]
+    private var scrollOrigin: CGPoint?
     var noticeKey: String?
     var errorKey: String?
     private weak var previousResponder: NSResponder?
@@ -343,7 +361,8 @@ import AppKit
         theme = NativeTheme(appearance: context.presentation.state.snapshot.environment.resolvedAppearance)
         for (name, key, value) in definitions {
             let field = NativeTextField(label: context.text(key), identifier: id + "." + name)
-            field.stringValue = value; field.delegate = self; fields[name] = field; labels.append((name, key)); addSubview(field)
+            field.stringValue = value; _ = field.retainedText
+            field.delegate = self; fields[name] = field; labels.append((name, key)); addSubview(field)
         }
         if let day {
             let picker = NativeDatePicker(label: context.text("sub.field_next_date"), identifier: id + ".date",
@@ -381,7 +400,14 @@ import AppKit
                 (NativeSize.toolbarHeight + NativeSpace.xs) * CGFloat(labels.count) +
                 (datePicker == nil ? 0 : NativeSize.toolbarHeight * 2 + NativeSpace.xs) +
                 noticeHeight(width: width - NativeSpace.xxl) + NativeSpace.xs +
-                NativeSize.toolbarHeight + NativeSpace.md)
+                NativeSize.toolbarHeight + NativeSpace.md + (onDiscardKept == nil ? 0 : NativeSize.toolbarHeight) +
+                (readOnlyRetained == nil ? 0 : NativeSize.toolbarHeight))
+    }
+    func showRetainedIssue(_ entry: RetainedDraftEntry, issue: RetainedDraftIssue) {
+        readOnlyRetained = entry; copiedRetained = false; errorKey = "retained.issue." + issue.rawValue
+        for field in fields.values { field.isEditable = false }
+        datePicker?.isEnabled = false
+        refresh()
     }
     override func paint(_ item: NativeRenderItem) {
         guard item.id == formID + ".notice" else { super.paint(item); return }
@@ -418,6 +444,10 @@ import AppKit
         let first = labels.first?.0 ?? ""
         window?.makeFirstResponder(fields[first])
         if let selection = selections[first], let editor = fields[first]?.currentEditor() as? NSTextView { editor.setSelectedRange(selection) }
+        if let scrollOrigin {
+            viewport.contentView.scroll(to: scrollOrigin)
+            viewport.reflectScrolledClipView(viewport.contentView)
+        }
         layer.map { NativeMotion.apply(.popover, to: $0, reduceMotion: context.presentation.state.snapshot.environment.reduceMotion) }
     }
     private func positionFloatingWindow() {
@@ -453,6 +483,7 @@ import AppKit
         for (key, field) in fields {
             if let text = field.currentEditor() as? NSTextView { selections[key] = text.selectedRange() }
         }
+        scrollOrigin = formViewport?.contentView.bounds.origin
         let responder = previousResponder; isHidden = true; layer.map { NativeMotion.stop($0) }
         removeViewport()
         removeFromSuperview()
@@ -461,7 +492,7 @@ import AppKit
     }
     override func dispose() {
         fields.values.forEach { $0.delegate = nil }
-        onSave = nil; onClose = nil; onChange = nil; retainedMenu?.dispose(); retainedMenu = nil
+        onSave = nil; onClose = nil; onChange = nil; onDiscardKept = nil; retainedMenu?.dispose(); retainedMenu = nil
         layer.map { NativeMotion.stop($0) }
         removeViewport()
         removeFromSuperview(); super.dispose()
@@ -496,20 +527,32 @@ import AppKit
             datePicker.frame = CGRect(x: NativeSpace.md + width * 0.4, y: y, width: width * 0.6, height: NativeSize.compactTarget)
             items.append(NativeRenderItem(id: formID + ".label.date", rect: CGRect(x: NativeSpace.md, y: y, width: width * 0.4, height: NativeSize.toolbarHeight), label: context.text("sub.field_next_date"), kind: .text))
             y += NativeSize.toolbarHeight + NativeSpace.xs
-            items.append(NativeRenderItem(id: formID + ".cycle", rect: CGRect(x: NativeSpace.md, y: y, width: width * 0.6, height: NativeSize.compactTarget), label: context.text("sub.field_cycle") + ": " + context.text("sub.cycle_" + cycle.rawValue), kind: .menuButton))
-            items.append(NativeRenderItem(id: formID + ".currency", rect: CGRect(x: NativeSpace.md + width * 0.6, y: y, width: width * 0.4, height: NativeSize.compactTarget), label: context.text("sub.field_currency") + ": " + currency, kind: .menuButton))
+            items.append(NativeRenderItem(id: formID + ".cycle", rect: CGRect(x: NativeSpace.md, y: y, width: width * 0.6, height: NativeSize.compactTarget), label: context.text("sub.field_cycle") + ": " + context.text("sub.cycle_" + cycle.rawValue), kind: .menuButton, enabled: readOnlyRetained == nil))
+            items.append(NativeRenderItem(id: formID + ".currency", rect: CGRect(x: NativeSpace.md + width * 0.6, y: y, width: width * 0.4, height: NativeSize.compactTarget), label: context.text("sub.field_currency") + ": " + currency, kind: .menuButton, enabled: readOnlyRetained == nil))
             y += NativeSize.toolbarHeight
         }
         if let key = errorKey ?? noticeKey {
             items.append(NativeRenderItem(id: formID + ".notice", rect: CGRect(x: NativeSpace.md, y: y, width: width, height: noticeHeight(width: width)), label: context.text(key), kind: .text, color: .textQuiet))
         }
         let actionY = bounds.height - NativeSize.toolbarHeight - NativeSpace.md
-        items.append(NativeRenderItem(id: formID + ".save", rect: CGRect(x: NativeSpace.md, y: actionY, width: width / 2 - NativeSpace.xs, height: NativeSize.toolbarHeight), label: context.text("event.save"), kind: .button, fill: .fill, color: .toastText))
+        items.append(NativeRenderItem(id: formID + ".save", rect: CGRect(x: NativeSpace.md, y: actionY, width: width / 2 - NativeSpace.xs, height: NativeSize.toolbarHeight), label: context.text("event.save"), kind: .button, enabled: readOnlyRetained == nil, fill: .fill, color: .toastText))
         items.append(NativeRenderItem(id: formID + ".close", rect: CGRect(x: bounds.midX, y: actionY, width: width / 2 - NativeSpace.xs, height: NativeSize.toolbarHeight), label: context.text("a11y.close"), kind: .button))
+        if onDiscardKept != nil {
+            items.append(NativeRenderItem(id: formID + ".discardKept", rect: CGRect(x: NativeSpace.md, y: actionY - NativeSize.toolbarHeight,
+                width: width, height: NativeSize.toolbarHeight), label: context.text("retained.discard"), kind: .button))
+        }
+        if readOnlyRetained != nil {
+            items.append(NativeRenderItem(id: formID + ".copyKept", rect: CGRect(x: NativeSpace.md, y: actionY - NativeSize.toolbarHeight * 2,
+                width: width / 2, height: NativeSize.toolbarHeight), label: context.text("retained.copy"), kind: .button))
+            if copiedRetained {
+                items.append(NativeRenderItem(id: formID + ".copiedKept", rect: CGRect(x: bounds.midX, y: actionY - NativeSize.toolbarHeight * 2,
+                    width: width / 2, height: NativeSize.toolbarHeight), label: context.text("retained.copied"), kind: .text))
+            }
+        }
         update(items: items)
     }
     func save() {
-        guard !fields.values.contains(where: { ($0.currentEditor() as? NSTextView)?.hasMarkedText() == true }) else { return }
+        guard readOnlyRetained == nil, !fields.values.contains(where: { ($0.currentEditor() as? NSTextView)?.hasMarkedText() == true }) else { return }
         onChange?(); onSave?()
     }
     override func showMenu(for id: String) -> Bool {
@@ -522,6 +565,12 @@ import AppKit
     private func activateForm(_ id: String) {
         if id == formID + ".save" { save() }
         else if id == formID + ".close" { onClose?() }
+        else if id == formID + ".discardKept" { onDiscardKept?() }
+        else if id == formID + ".copyKept", let entry = readOnlyRetained {
+            if RetainedDraftStatusView.writePlainText(RetainedDraftStatusView.plainText(entry, context: context)) {
+                copiedRetained = true; refresh()
+            }
+        }
         else {
             let values = id.hasSuffix(".cycle") ? SubscriptionCycle.allCases.map(\.rawValue) : PanelCurrency.minorUnits.keys.sorted()
             let entries = values.map { value in NativeMenuEntry(id: value, title: id.hasSuffix(".cycle") ? context.text("sub.cycle_" + value) : value, checked: id.hasSuffix(".cycle") ? cycle.rawValue == value : currency == value) }

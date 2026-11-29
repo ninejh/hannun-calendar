@@ -1,6 +1,6 @@
 import AppKit
 
-/// DESIGN_SYSTEM section 3 shadow.popover. Retain one instance per floating surface.
+/// Applies the popover shadow. Retain one instance per floating surface.
 /// The host must allow overflow and place surfaceRect in its own coordinate space.
 @MainActor final class NativeSurfaceShadow {
     private weak var host: CALayer?

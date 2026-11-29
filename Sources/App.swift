@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 import CryptoKit
 import Darwin
 import ImageIO
@@ -184,6 +185,7 @@ final class NativeLayoutViewportContext: @unchecked Sendable {
     let presentation: BoardViewModel
     let root: BoardRootView
     let panel: DesktopPanel
+    let retainedDraftStore: RetainedDraftStore
     private var statusItem: NSStatusItem?
 #if HANNUN_TESTING
     var testStatusItem: NSStatusItem? { disposed ? nil : statusItem }
@@ -197,6 +199,9 @@ final class NativeLayoutViewportContext: @unchecked Sendable {
     private var observation: ObservationToken?
     private var starting: Task<Void, Never>?
     private var disposed = false
+    private var externalQuitStarted = false
+    private var retainedDraftsInstalled = false
+    private var userQuitIntent = false
     private var menuKey: String?
     private var mainMenu: NSMenu?
     private let viewportContext: NativeLayoutViewportContext?
@@ -218,9 +223,11 @@ final class NativeLayoutViewportContext: @unchecked Sendable {
         let application = try NativeBoardApplication.make(configuration: configuration, layoutViewport: { viewport.value })
         return NativeAppComposition(application: application, frame: actualFrame ?? .zero, createsStatusItem: createsStatusItem, viewportContext: viewport)
     }
-    init(application: NativeBoardApplication, frame explicitFrame: CGRect? = nil, createsStatusItem: Bool = true, viewportContext: NativeLayoutViewportContext? = nil, updater: (any AppUpdating)? = nil) {
+    init(application: NativeBoardApplication, frame explicitFrame: CGRect? = nil, createsStatusItem: Bool = true, viewportContext: NativeLayoutViewportContext? = nil, updater: (any AppUpdating)? = nil, retainedDraftStore: RetainedDraftStore? = nil) {
         self.viewportContext = viewportContext
         self.application = application
+        let drafts = retainedDraftStore ?? application.retainedDrafts
+        self.retainedDraftStore = drafts
         self.updater = updater ?? AppUpdaterFactory.make(configuration: application.configuration)
         presentation = BoardViewModel(application: application)
         root = BoardRootView(presentation: presentation, strings: application.preferences.strings,
@@ -230,6 +237,14 @@ final class NativeLayoutViewportContext: @unchecked Sendable {
         let frame = explicitFrame ?? display?.visibleFrame ?? .zero
         panel = DesktopPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
+        root.lookupRetainedEventSource = { [weak application] source, baseline in
+            guard let application else { return .failure(AppFailure(code: .calendarUnavailable)) }
+            return await application.lookupRetainedEventSource(source, baseline)
+        }
+        root.markRetainedCreateSubmitted = { await drafts.markCreateSubmitted($0, operationID: $1) }
+        root.recordRetainedCreateOutcome = { await drafts.recordCreateOutcome($0, operationID: $1, submission: $2) }
+        root.onRetainedDraftsFirstVisible = { acknowledgment in Task { _ = await drafts.acknowledge(acknowledgment) } }
+        presentation.onSettleRetainedDraft = { await drafts.settle($0, resolution: $1) }
         panel.colorSpace = .sRGB
         panel.title = "Hannun Calendar Desktop"; panel.isReleasedWhenClosed = false
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
@@ -256,10 +271,15 @@ final class NativeLayoutViewportContext: @unchecked Sendable {
         if let starting { await starting.value; return }
         let task = Task { @MainActor in
             self.lastStartupReceipt = await self.presentation.load(nil)
-            guard !self.disposed else { return }
+            guard !self.disposed, !self.externalQuitStarted else { return }
+            let drafts = await self.retainedDraftStore.read()
+            guard !self.disposed, !self.externalQuitStarted else { return }
+            self.root.installRetainedDrafts(drafts)
+            self.retainedDraftsInstalled = true
             self.root.needsLayout = true; self.root.layoutSubtreeIfNeeded(); self.showBoard(); self.application.start()
             let handle = self.application.submit(.uiReady, context: self.context())
             let ready = await handle.settled.value
+            guard !self.externalQuitStarted else { return }
             if case .success = ready { self.isReady = true; self.updater?.start() } else { self.lastStartupReceipt = ready }
         }
         starting = task; await task.value; starting = nil
@@ -336,7 +356,10 @@ final class NativeLayoutViewportContext: @unchecked Sendable {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         Task { @MainActor in _ = await self.hideBoard() }; return false
     }
-    func showBoard() { guard !disposed else { return }; panel.orderFrontRegardless(); root.layoutSubtreeIfNeeded() }
+    func showBoard() {
+        guard !disposed, !externalQuitStarted, retainedDraftsInstalled else { return }
+        panel.orderFrontRegardless(); root.layoutSubtreeIfNeeded()
+    }
     func openSettings() { guard !disposed else { return }; showBoard(); application.requestSettings() }
     @discardableResult func flushForLifecycle() async -> CommandReceipt {
         let result = await presentation.flushNotes()
@@ -524,7 +547,28 @@ final class NativeLayoutViewportContext: @unchecked Sendable {
     }
     @objc private func loginAction() { presentation.send(.command(.setLogin(liveLoginStatus != .enabled))) }
     @objc private func loginSettingsAction() { presentation.send(.command(.open(.login))) }
-    @objc private func quitAction() { NSApp.terminate(nil) }
+    @objc private func quitAction() {
+        userQuitIntent = true
+        defer { userQuitIntent = false }
+        NSApp.terminate(nil)
+    }
+    func consumeUserQuitIntent() -> Bool {
+        defer { userQuitIntent = false }
+        return userQuitIntent
+    }
+
+    func captureForExternalQuit(drainDeadline: ContinuousClock.Instant) -> ExternalQuitCapture {
+        externalQuitStarted = true
+        let mounted = panel.contentView === root
+        let drafts = mounted ? root.captureRetainedDrafts() : []
+        let handles = mounted ? root.retainedDraftDrainHandles() : []
+        let notes = drafts.first { $0.kind == .notes }
+        let notesText: String? = if case .notes(let value) = notes?.fields { value.text } else { nil }
+        var cells: [UUID: NativeReceiptCell] = [:]
+        for (handle, _) in handles { cells[handle.id] = application.terminationReceiptCell(handle.id) }
+        let pending = application.closeForExternalQuit(drainDeadline: drainDeadline, notesText: notesText)
+        return ExternalQuitCapture(drafts: drafts, handles: handles, cells: cells, pending: pending, mounted: mounted)
+    }
     @objc private func checkUpdatesAction() {
         guard updater?.canCheckForUpdates == true else { return }
         updater?.checkForUpdates()
@@ -606,6 +650,33 @@ final class NativeLayoutViewportContext: @unchecked Sendable {
     }
 }
 
+struct ExternalQuitCapture {
+    let drafts: [RetainedDraftEntry]
+    let handles: [(handle: OperationHandle, reference: RetainedDraftReference)]
+    let cells: [UUID: NativeReceiptCell]
+    let pending: [NativeReceiptCell]
+    let mounted: Bool
+}
+
+@MainActor private final class ExternalQuitAttempt {
+    let id = UUID()
+    let capturedAt = Instant(date: Date())
+    let drainDeadline: ContinuousClock.Instant
+    let deadline: ContinuousClock.Instant
+    let capture: ExternalQuitCapture
+    var startedMarker: Task<RetainedDraftWriteResult, Never>?
+    var timer: Timer?
+    var retaining = false
+    var replied = false
+
+    init(entered: ContinuousClock.Instant, composition: NativeAppComposition) {
+        drainDeadline = entered.advanced(by: .seconds(1))
+        // Leave two watchdog ticks for the MainActor to deliver the reply within two seconds.
+        deadline = entered.advanced(by: .milliseconds(1980))
+        capture = composition.captureForExternalQuit(drainDeadline: drainDeadline)
+    }
+}
+
 func terminationFailureMessage(_ failure: AppFailure, strings: NativeStrings, language: String) -> String {
     func available(_ key: String) -> Bool {
         guard let value = strings.dictionaries["en"]?[key] else { return false }
@@ -624,25 +695,153 @@ func terminationFailureMessage(_ failure: AppFailure, strings: NativeStrings, la
     let composition: NativeAppComposition
     private let onReady: (@MainActor (NativeAppComposition) async -> Void)?
     var activateForReopen: @MainActor () -> Void = { NSApp.activate(ignoringOtherApps: true) }
-    private var terminating = false
+    private var directQuitPending = false
+    private var externalQuit: ExternalQuitAttempt?
+    var onExternalQuitEntry: (@MainActor () -> Void)?
+    var onExternalQuitReply: (@MainActor () -> Void)?
     init(composition: NativeAppComposition, onReady: (@MainActor (NativeAppComposition) async -> Void)? = nil) {
         self.composition = composition; self.onReady = onReady; super.init()
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Task { @MainActor in await self.composition.start(); await self.onReady?(self.composition) }
+        Task { @MainActor in
+            guard self.externalQuit == nil else { return }
+            await self.composition.start()
+            if self.externalQuit == nil { await self.onReady?(self.composition) }
+        }
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard externalQuit == nil else { return false }
         composition.showBoard(); activateForReopen(); return false
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if terminating { return .terminateCancel }; terminating = true
+        let entered = ContinuousClock.now
+        let localIntent = composition.consumeUserQuitIntent()
+        if externalQuit != nil || directQuitPending { return .terminateLater }
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let externalEvent = event?.eventClass == kCoreEventClass && event?.eventID == kAEQuitApplication
+        if localIntent && !externalEvent { beginDirectQuit(sender) }
+        else { beginExternalQuit(sender, entered: entered) }
+        return .terminateLater
+    }
+
+    private func beginExternalQuit(_ sender: NSApplication, entered: ContinuousClock.Instant) {
+        onExternalQuitEntry?()
+        let attempt = ExternalQuitAttempt(entered: entered, composition: composition)
+        externalQuit = attempt
+        let store = composition.retainedDraftStore
+        let application = composition.application
+        if !attempt.capture.drafts.isEmpty || application.hasUnsettledTerminationWork {
+            let id = attempt.id, hasDrafts = !attempt.capture.drafts.isEmpty, deadline = attempt.deadline
+            attempt.startedMarker = Task { await store.begin(attemptID: id, hadDraftCandidates: hasDrafts, deadline: deadline) }
+        }
+        // AppKit runs a modal run loop while waiting for a deferred termination reply.
+        let timer = Timer(timeInterval: 0.01, repeats: true) { [weak self, weak sender, weak attempt] _ in
+            MainActor.assumeIsolated {
+                guard let self, let sender, let attempt else { return }
+                let now = ContinuousClock.now
+                if now >= attempt.deadline { self.allowExternalQuit(sender, attempt: attempt) }
+                else if now >= attempt.drainDeadline { self.retainExternalQuit(sender, attempt: attempt, receipt: nil) }
+            }
+        }
+        attempt.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        Task { @MainActor in
+            guard ContinuousClock.now < attempt.drainDeadline else { return }
+            let receipt = if attempt.capture.mounted {
+                await application.flushTerminationNotes { await self.composition.flushForLifecycle() }
+            } else { await application.flush() }
+            self.retainExternalQuit(sender, attempt: attempt,
+                                    receipt: ContinuousClock.now < attempt.drainDeadline ? receipt : nil)
+        }
+    }
+
+    private func retainExternalQuit(_ sender: NSApplication, attempt: ExternalQuitAttempt, receipt: CommandReceipt?) {
+        guard !attempt.retaining, !attempt.replied else { return }
+        attempt.retaining = true
+        let application = composition.application
+        let currentHandles = attempt.capture.mounted ? composition.root.retainedDraftDrainHandles() : []
+        let byGeneration = Dictionary(grouping: attempt.capture.handles + currentHandles, by: \.reference)
+        var confirmed = Set<RetainedDraftReference>()
+        var failed = false, unknown = receipt == nil
+        func observe(_ receipt: CommandReceipt?) {
+            switch receipt {
+            case nil: unknown = true
+            case .failure(let failure, _):
+                if failure.committed == .unknown { unknown = true }
+                else { failed = true }
+            case .success(.eventSaved(let saved), _) where saved.metadataStatus == .failed: failed = true
+            default: break
+            }
+        }
+        observe(receipt)
+        for cell in attempt.capture.pending { observe(cell.receipt) }
+        let candidates = attempt.capture.drafts.map { draft in
+            guard let handle = byGeneration[draft.reference]?.last?.handle else { return draft }
+            let settled = (attempt.capture.cells[handle.id] ?? application.terminationReceiptCell(handle.id))?.receipt
+            observe(settled)
+            switch settled {
+            case .success(.eventSaved(let saved), _) where saved.metadataStatus == .failed:
+                let source = saved.savedEvent.retainedSource(provider: composition.presentation.retainedEventProvider)
+                let submission = RetainedDraftSubmission.metadataFailed(operationID: handle.id, eventSource: source)
+                if draft.mode == .edit, case .event(let baseline) = draft.baseline {
+                    return RetainedDraftEntry(id: draft.id, generation: draft.generation, mode: .edit,
+                        target: .event(source), baseline: .event(.init(version: saved.savedEvent.version, projectID: baseline.projectID, pinned: baseline.pinned)),
+                        fields: draft.fields, submission: submission)
+                }
+                return draft.withSubmission(submission)
+            case .success:
+                confirmed.insert(draft.reference)
+                return draft
+            case .failure(let failure, _) where failure.committed == .yes:
+                confirmed.insert(draft.reference)
+                return draft
+            case .failure(let failure, _) where failure.committed == .no:
+                return draft.withSubmission(.notCommitted)
+            default:
+                if draft.submission == .unsubmitted || draft.submission == .notCommitted {
+                    return draft.withSubmission(.unknown(operationID: handle.id))
+                }
+                return draft
+            }
+        }.filter { !confirmed.contains($0.reference) }
+        let outcome: RetainedDraftFlushOutcome = unknown ? .unknown : failed ? .failed : .settled
+        if attempt.startedMarker == nil, candidates.isEmpty, outcome == .settled {
+            allowExternalQuit(sender, attempt: attempt)
+            return
+        }
+        let store = composition.retainedDraftStore
+        let confirmedSaved = confirmed
+        Task { @MainActor in
+            let started = if let marker = attempt.startedMarker { await marker.value }
+                else { await store.begin(attemptID: attempt.id, hadDraftCandidates: !attempt.capture.drafts.isEmpty, deadline: attempt.deadline) }
+            if !attempt.replied, ContinuousClock.now < attempt.deadline, started == .done {
+                _ = await store.retain(attemptID: attempt.id, capturedAt: attempt.capturedAt, flushOutcome: outcome,
+                                       entries: candidates, confirmedSaved: confirmedSaved)
+            }
+            self.allowExternalQuit(sender, attempt: attempt)
+        }
+    }
+
+    private func allowExternalQuit(_ sender: NSApplication, attempt: ExternalQuitAttempt) {
+        guard !attempt.replied else { return }
+        attempt.replied = true
+        attempt.timer?.invalidate()
+        attempt.timer = nil
+        onExternalQuitReply?()
+        // AppKit exits the process. Keep both the board and sidecar lock owners alive through the reply.
+        sender.reply(toApplicationShouldTerminate: true)
+    }
+
+    private func beginDirectQuit(_ sender: NSApplication) {
+        directQuitPending = true
         Task { @MainActor in
             let receipt = await self.composition.flushForTermination()
             if case .success = receipt {
                 self.composition.dispose(); sender.reply(toApplicationShouldTerminate: true)
             } else if case .failure(let failure, _) = receipt {
-                self.terminating = false
+                self.directQuitPending = false
                 sender.reply(toApplicationShouldTerminate: false)
                 self.composition.showBoard()
                 NSApp.activate(ignoringOtherApps: true)
@@ -671,9 +870,8 @@ func terminationFailureMessage(_ failure: AppFailure, strings: NativeStrings, la
                 if alert.runModal() == .alertFirstButtonReturn && review { _ = self.composition.reviewTerminationDraft() }
             }
         }
-        return .terminateLater
     }
-    func applicationWillTerminate(_ notification: Notification) { composition.dispose() }
+    func applicationWillTerminate(_ notification: Notification) { if externalQuit == nil { composition.dispose() } }
     @objc func undo(_ sender: Any?) { composition.undoRespectingText() }
 }
 
@@ -695,6 +893,17 @@ func terminationFailureMessage(_ failure: AppFailure, strings: NativeStrings, la
             let delegate = try makeDelegate(arguments: CommandLine.arguments)
             app.delegate = delegate
             withExtendedLifetime(delegate) { app.run() }
+        } catch BoardDestinationLock.Failure.held {
+#if !HANNUN_TESTING
+            if let bundleID = Bundle.main.bundleIdentifier {
+                let otherInstances = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                    .filter { $0.processIdentifier != getpid() && !$0.isTerminated }
+                if otherInstances.count == 1 {
+                    _ = otherInstances[0].activate(from: .current, options: [])
+                }
+            }
+#endif
+            exit(EXIT_SUCCESS)
         } catch {
 #if HANNUN_TESTING
             if error is NativeSyntheticProviderInvalid { print("FAIL: PROVIDER_STATE_INVALID"); exit(2) }
@@ -712,28 +921,13 @@ func terminationFailureMessage(_ failure: AppFailure, strings: NativeStrings, la
     @MainActor private static func makeDelegate(arguments: [String]) throws -> AppDelegate {
 #if HANNUN_TESTING
         if arguments.contains("--fixture") || arguments.contains("--suite") || arguments.contains("--scratch-root") {
-            let host = try NativeTestHost(arguments: arguments)
+            let host = try NativeTestHost(arguments: arguments, lockBoardForLaunch: true)
             let application = try host.makeApplication()
             let origin = NSScreen.main?.visibleFrame.origin ?? .zero
-            let composition = NativeAppComposition(application: application, frame: CGRect(origin: origin, size: host.viewport))
-            try host.attach(window: composition.panel, statusItemProvider: composition.testStatusItemProvider())
-            host.driver?.eligiblePopoverWindows = { [weak composition] in
-                guard let composition, composition.panel.isVisible else { return [] }
-                let controllers = [composition.root.controller(for: .projects), composition.root.controller(for: .deadlines)]
-                return controllers.compactMap { controller in
-                    guard let controller, controller.view.window === composition.panel,
-                          !controller.view.isHiddenOrHasHiddenAncestor else { return nil }
-                    let editor: ProjectDeadlineEditor?
-                    if let projects = controller as? ProjectsPanelController { editor = projects.editor }
-                    else if let deadlines = controller as? DeadlinesPanelController { editor = deadlines.editor }
-                    else { return nil }
-                    guard let editor, editor.popover.isShown,
-                          editor.popover.contentViewController?.view === editor.surface,
-                          let window = editor.surface.window, window !== composition.panel, window.isVisible else { return nil }
-                    return window
-                }
-            }
-            return AppDelegate(composition: composition) { session in
+            let composition = NativeAppComposition(application: application, frame: CGRect(origin: origin, size: host.viewport),
+                                                   retainedDraftStore: host.retainedDraftStore)
+            try host.attach(composition: composition)
+            let delegate = AppDelegate(composition: composition) { session in
                 guard host.suite != "manual" else { return }
                 guard session.isReady else { print("FAIL: native UI not ready"); host.dispose(); session.dispose(); exit(2) }
                 let result = await host.run()
@@ -744,6 +938,9 @@ func terminationFailureMessage(_ failure: AppFailure, strings: NativeStrings, la
                 if code != result { print("FAIL: native lifecycle flush") }
                 host.dispose(); session.dispose(); exit(code)
             }
+            delegate.onExternalQuitEntry = host.recordExternalQuitEntry
+            delegate.onExternalQuitReply = host.recordExternalQuitReply
+            return delegate
         }
 #endif
         let options = try NativeLaunchOptions(arguments: arguments)

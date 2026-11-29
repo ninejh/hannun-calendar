@@ -126,7 +126,8 @@ class CPUBudget:
         self.folder = root / 'build/build-cpu/scheduler'
         resources.require(not any(p.is_symlink() for p in [self.folder, *self.folder.parents]), 'Symlink CPU budget path refused')
         self.folder.mkdir(parents=True, exist_ok=True)
-        self.pressure = pressure
+        self.github_actions = os.environ.get('GITHUB_ACTIONS') == 'true'
+        self.pressure = pressure and not self.github_actions
         self.timeout = float(timeout if timeout is not None else os.environ.get('HANNUN_CPU_WAIT_SECONDS', '1800'))
         resources.require(math.isfinite(self.timeout) and self.timeout > 0, 'CPU wait timeout must be positive and finite')
 
@@ -168,6 +169,9 @@ class CPUBudget:
             if stream.tell() > 4 * 1024**2:
                 stream.seek(0); stream.truncate()
             stream.write(json.dumps(record) + '\n'); stream.flush()
+        if self.github_actions:
+            timing = {name: value for name, value in record.items() if name != 'command'}
+            print('Native scheduler: ' + json.dumps(timing), flush=True)
 
     def pressure_sample(self, logical):
         # Called under the shared admission mutex; sample at most four times/s.
@@ -206,6 +210,9 @@ class CPUBudget:
             try:
                 with self.state() as entries: entries.append(entry)
                 started = time.monotonic()
+                if self.github_actions:
+                    self.event('queued', id=identifier, pid=os.getpid(), requested=self.requested,
+                               capacity=self.capacity, timeoutSeconds=self.timeout)
                 while True:
                     with self.state() as entries:
                         active = sum(e['jobs'] for e in entries)
@@ -225,6 +232,9 @@ class CPUBudget:
                             next(e for e in entries if e['id'] == identifier)['jobs'] = self.jobs
                             break
                     if time.monotonic() - started >= self.timeout:
+                        if self.github_actions:
+                            self.event('timeout', id=identifier, pid=os.getpid(),
+                                       waitedSeconds=time.monotonic() - started)
                         raise TimeoutError(f'CPU budget wait exceeded {self.timeout:g}s; compiler NOT RUN')
                     time.sleep(.1)
                 self.fd = owner.fileno()
@@ -497,7 +507,7 @@ def run_build(root, output):
         shutil.copyfile(workspace / 'Resources/Info.plist', app / 'Contents/Info.plist')
         subprocess.run(['codesign', '--force', '--sign', '-', '--entitlements',
                         str(workspace / 'Resources/HannunCalendar.entitlements'), str(app)], check=True)
-        verify_bundle.verify(app)
+        verify_bundle.verify(app, source_plist=workspace / 'Resources/Info.plist')
         destination = output / app.name
         resources.require(not destination.is_symlink(), 'Symlink output application refused')
         if destination.exists():
@@ -559,7 +569,7 @@ def gui_lock_owner(lock, waiter_pid):
         return 'owner unavailable'
 
 
-def run_gui_unit_command(command, cwd, timeout):
+def run_gui_unit_command(command, cwd, timeout, env=None):
     lock = Path(command[2])
     resources.require(lock.is_absolute() and not any(p.is_symlink() for p in [lock, *lock.parents]),
                       'GUI lock requires an absolute regular path')
@@ -570,7 +580,7 @@ def run_gui_unit_command(command, cwd, timeout):
         locked = command[:3] + [sys.executable, '-c', LOCKED_UNIT_EXEC, str(ready), *command[3:]]
         started = time.monotonic_ns()
         deadline = started + int(lock_timeout * 1e9)
-        process = subprocess.Popen(locked, cwd=cwd, start_new_session=True, stdin=subprocess.PIPE, bufsize=0)
+        process = subprocess.Popen(locked, cwd=cwd, env=env, start_new_session=True, stdin=subprocess.PIPE, bufsize=0)
         try:
             acquired, announced = None, False
             while process.poll() is None:
@@ -612,10 +622,10 @@ def run_gui_unit_command(command, cwd, timeout):
             raise subprocess.CalledProcessError(code, command)
 
 
-def run_unit_command(command, cwd, timeout=180, lease_fd=None):
+def run_unit_command(command, cwd, timeout=180, lease_fd=None, env=None):
     if len(command) >= 4 and Path(command[0]).name == 'lockf' and command[1] == '-k':
-        return run_gui_unit_command(command, cwd, timeout)
-    process = subprocess.Popen(command, cwd=cwd, start_new_session=True,
+        return run_gui_unit_command(command, cwd, timeout, env=env)
+    process = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True,
                                **({'pass_fds': (lease_fd,)} if lease_fd is not None else {}))
     try:
         code = process.wait(timeout=timeout)
@@ -626,9 +636,9 @@ def run_unit_command(command, cwd, timeout=180, lease_fd=None):
         raise subprocess.CalledProcessError(code, command)
 
 
-def run_cpu_unit_command(command, cwd):
+def run_cpu_unit_command(command, cwd, env=None):
     with CPUBudget(requested=1).lease() as lease:
-        run_unit_command(command, cwd, lease_fd=lease.fd)
+        run_unit_command(command, cwd, lease_fd=lease.fd, env=env)
 
 
 def prepare_executable_test(root, output, name):
@@ -670,15 +680,17 @@ def prepare_executable_test(root, output, name):
 
 def execute_prepared_test(root, output, name, prepared):
     work, workspace, binary = prepared
+    # Tests resolving artifact paths run in a different cwd from the caller.
+    env = {**os.environ, 'HANNUN_BUILD_DIR': str(output)} if 'HANNUN_BUILD_DIR' in os.environ else None
     command = [str(binary)]
     if name in GUI_TARGETS:
         command = ['lockf', '-k', str(root / 'build/gui.lock')] + command
     print(('Prepared ' + name + '; waiting for GUI execution') if name in GUI_TARGETS else 'Running ' + name, flush=True)
     try:
         if name in GUI_TARGETS:
-            run_unit_command(command, workspace)
+            run_unit_command(command, workspace, env=env)
         else:
-            run_cpu_unit_command(command, workspace)
+            run_cpu_unit_command(command, workspace, env=env)
         shutil.copyfile(workspace / 'source-sha256.json', output / (name + '-source-sha256.json'))
         shutil.copyfile(work / 'build-provenance.json', output / (name + '-build.json'))
     except BaseException:

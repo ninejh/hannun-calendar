@@ -1,6 +1,6 @@
 import Foundation
 
-// Frozen T-034 surface, API_CONTRACT §7. Changes require Commander review.
+// This in-process contract is frozen.
 // All values stay in-process. Domain DTOs are shared, never JSON round-tripped.
 struct OperationContext: Sendable, Equatable {
     let id: UUID

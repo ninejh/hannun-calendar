@@ -22,13 +22,18 @@ enum ProjectPalette {
         var eventInverse: EventPreviewInverse? = nil
         var failure: AppFailure? = nil
         var notesGeneration: Int? = nil
-        var fallbackAgenda: (DateOnly, PresentationAnchor?)? = nil
+        var fallbackAgenda: AgendaFallback? = nil
         var feedback: PresentationFeedback? = nil
         var previousPreference: Bool? = nil
         var focusAdmittedAt: Instant? = nil
         var calendarReadOrder: Int? = nil
         // Only native-generated scheduling nonces touched by this projection; never a board cache.
         var projectionSchedules: [UUID: UUID] = [:]
+    }
+    private struct AgendaFallback {
+        let day: DateOnly
+        let anchor: PresentationAnchor?
+        let request: UUID
     }
     private struct UndoPreview {
         var source: UUID
@@ -58,8 +63,25 @@ enum ProjectPalette {
     private var toastTimer: ObservationToken?
     private var undoPreview: UndoPreview?
     private var notesGeneration = 0
+    private var retainedNotes: RetainedEditingSession?
+    private(set) var restoredNotes: RetainedDraftEntry?
+    private var retainedForms: [DraftKey: RetainedEditingSession] = [:]
+    private var displacedRetainedForms: [UUID: RetainedEditingSession] = [:]
+    private var latestRetainedNotesHandle: (handle: OperationHandle, reference: RetainedDraftReference)?
+    private(set) var keptDrafts: [RetainedDraftEntry] = []
+    private var settlingKeptDrafts: Set<RetainedDraftReference> = []
+    private var retainedCreateOperations: [RetainedDraftReference: UUID] = [:]
+    private var retainedCreateAdmissionOpen = true
+    var onReviewRetainedDraft: (@MainActor (RetainedDraftEntry, RetainedDraftIssue?) -> Void)?
+    var onRequestDiscardRetainedDraft: (@MainActor (RetainedDraftReference) -> Void)?
+    var onKeptDraftsChanged: (@MainActor () -> Void)?
+    var onSettleRetainedDraft: (@MainActor (RetainedDraftReference, RetainedDraftResolution) async -> RetainedDraftWriteResult)?
+    var lookupRetainedEventSource: (@MainActor (RetainedEventSource, RetainedEventBaseline) async -> Result<EventRecord, AppFailure>)?
+    var markRetainedCreateSubmitted: (@MainActor (RetainedDraftReference, UUID) async -> RetainedDraftWriteResult)?
+    var recordRetainedCreateOutcome: (@MainActor (RetainedDraftReference, UUID, RetainedDraftSubmission) async -> RetainedDraftWriteResult)?
     private var disposed = false
     private var seenActions: [UUID] = []
+    private var agendaRequest: UUID?
     private struct CalendarReadError {
         var order: Int
         var canRetire: Bool
@@ -96,10 +118,175 @@ enum ProjectPalette {
     func setDraft(_ key: DraftKey, value: DraftValue) {
         guard !disposed else { return }
         state.drafts[key] = value
-        if key == .notes { notesGeneration += 1; scheduleNotes() }
+        if key == .notes {
+            if let draft = value.textValue, !draft.isComposing {
+                let fields = RetainedDraftFields.notes(.init(text: draft.text))
+                if retainedNotes == nil {
+                    retainedNotes = RetainedEditingSession(target: .notes, fields: .notes(.init(text: base.board.notes)))
+                }
+                retainedNotes?.fields = fields
+            }
+            notesGeneration += 1
+            scheduleNotes()
+        }
         publish([.drafts], affected: key == .notes ? [.notes] : [])
     }
-    func clearDraft(_ key: DraftKey) { state.drafts.removeValue(forKey: key); publish([.drafts]) }
+    func clearDraft(_ key: DraftKey) {
+        state.drafts.removeValue(forKey: key)
+        retainedForms.removeValue(forKey: key)
+        if key == .notes { retainedNotes = nil; restoredNotes = nil }
+        publish([.drafts])
+    }
+    func retainedForm(_ key: DraftKey) -> RetainedEditingSession? { retainedForms[key] }
+    func keepRetainedForm(_ form: RetainedEditingSession, for key: DraftKey) {
+        if let previous = retainedForms[key], previous.id != form.id, previous.captured != nil {
+            displacedRetainedForms[previous.id] = previous
+        }
+        displacedRetainedForms.removeValue(forKey: form.id)
+        retainedForms[key] = form
+    }
+    func restoreRetainedForm(_ entry: RetainedDraftEntry, for key: DraftKey) {
+        let existing = (Array(retainedForms.values) + Array(displacedRetainedForms.values)).first { $0.restored == entry.reference }
+        keepRetainedForm(existing ?? RetainedEditingSession(restoring: entry), for: key)
+    }
+    func latestKeptDraft(_ stored: RetainedDraftEntry) -> RetainedDraftEntry {
+        (Array(retainedForms.values) + Array(displacedRetainedForms.values)).first { $0.restored == stored.reference }?.restoredEntry ?? stored
+    }
+    func captureRetainedForms() -> [RetainedDraftEntry] {
+        var drafts = displacedRetainedForms
+        for form in retainedForms.values { drafts[form.id] = form }
+        return drafts.values.compactMap(\.captured).sorted { $0.id.uuidString < $1.id.uuidString } + [captureRetainedNotes()].compactMap { $0 }
+    }
+    func retainedDraftDrainHandles() -> [(handle: OperationHandle, reference: RetainedDraftReference)] {
+        retainedForms.values.compactMap(\.drainHandle) + displacedRetainedForms.values.compactMap(\.drainHandle) + [latestRetainedNotesHandle].compactMap { $0 }
+    }
+    func installKeptDrafts(_ entries: [RetainedDraftEntry]) {
+        keptDrafts = entries
+        onKeptDraftsChanged?()
+    }
+    @discardableResult func reviewKeptDraft(_ identity: RetainedDraftIdentity) -> Bool {
+        guard let entry = keptDrafts.first(where: { $0.identity == identity }), let onReviewRetainedDraft else { return false }
+        onReviewRetainedDraft(entry, nil)
+        return true
+    }
+    func retainedDraftIssue(_ draft: RetainedDraftEntry) -> RetainedDraftIssue? { draft.localIssue(in: application.current) }
+    func checkRetainedEvent(_ entry: RetainedDraftEntry) async -> Result<EventRecord, AppFailure> {
+        guard case .event(let source) = entry.target, case .event(let baseline) = entry.baseline,
+              let lookupRetainedEventSource else { return .failure(AppFailure(code: .calendarUnavailable)) }
+        return await lookupRetainedEventSource(source, baseline)
+    }
+    var retainedOriginalSnapshot: BoardSnapshot { application.current }
+    var retainedEventProvider: RetainedEventProvider {
+        ((application as? NativeBoardApplication).map { $0.configuration.adapterMode == .fake } ?? true) ? .synthetic : .eventKit
+    }
+    func canSaveRetained(_ form: RetainedEditingSession?) -> Bool {
+        guard let entry = form?.restoredEntry else { return true }
+        guard let issue = retainedDraftIssue(entry) else { return true }
+        onReviewRetainedDraft?(entry, issue)
+        return false
+    }
+    func closeRetainedCreateAdmission() { retainedCreateAdmissionOpen = false }
+    func admitRetainedCreate(_ form: RetainedEditingSession, command: BoardCommand, feedback: PresentationFeedback? = nil,
+                             isCurrent: @MainActor () -> Bool) async -> Result<OperationHandle, AppFailure> {
+        let failure = AppFailure(code: .storageWriteFailed, messageKey: "error.storage_write_failed", retryable: true)
+        guard !disposed, retainedCreateAdmissionOpen, form.needsCreateMark,
+              let reference = form.restored, let entry = form.restoredEntry,
+              retainedDraftIssue(entry) == nil, !settlingKeptDrafts.contains(reference),
+              retainedCreateOperations[reference] == nil,
+              let markRetainedCreateSubmitted, let recordRetainedCreateOutcome else { return .failure(failure) }
+        let id = UUID(), generation = form.generation
+        retainedCreateOperations[reference] = id
+        form.markCreate(id)
+        let mark = await markRetainedCreateSubmitted(reference, id)
+        guard mark == .done else {
+            if case .failed = mark { form.clearCreateMark() }
+            retainedCreateOperations.removeValue(forKey: reference)
+            return .failure(failure)
+        }
+        if !disposed, retainedCreateAdmissionOpen, isCurrent(), generation == form.generation,
+           retainedDraftIssue(entry) == nil, let handle = submit(command, feedback: feedback, operationID: id) {
+            form.begin(handle)
+            return .success(handle)
+        }
+        if await recordRetainedCreateOutcome(reference, id, .notCommitted) == .done { form.clearCreateMark() }
+        retainedCreateOperations.removeValue(forKey: reference)
+        return .failure(failure)
+    }
+    func finishRetainedSave(_ form: RetainedEditingSession?, operation: UUID, receipt: CommandReceipt) {
+        guard let form else { return }
+        let reference = form.restored
+        let marked = reference.flatMap { retainedCreateOperations[$0] } == operation
+        if marked, let reference {
+            retainedCreateOperations.removeValue(forKey: reference)
+            if case .failure(let failure, _) = receipt, failure.committed == .no {
+                let record = recordRetainedCreateOutcome
+                Task { [weak self] in
+                    guard let self else { return }
+                    self.retainedCreateOperations[reference] = operation
+                    let outcome = await record?(reference, operation, .notCommitted)
+                    self.retainedCreateOperations.removeValue(forKey: reference)
+                    if outcome == .done { form.finish(operation, receipt: receipt) }
+                }
+                return
+            }
+        }
+        let board = application.current.board
+        let createdLocalBaseline: RetainedDraftFields? = switch (form.target, form.fields) {
+        case (.new, .subscription): board.subscriptions.first { $0.id == form.id }?.retainedFields
+        case (.new, .todo): board.todos.first { $0.id == form.id }?.retainedFields
+        case (.new, .habit): board.habits.first { $0.id == form.id }.map { .habit(.init(title: $0.title)) }
+        default: nil
+        }
+        let confirmed = form.finish(operation, receipt: receipt, eventProvider: retainedEventProvider,
+                                    createdLocalBaseline: createdLocalBaseline)
+        guard let reference else { return }
+        if marked, case .success(.eventSaved(let saved), _) = receipt, saved.metadataStatus == .failed,
+           let recordRetainedCreateOutcome {
+            let source = saved.savedEvent.retainedSource(provider: retainedEventProvider)
+            Task { _ = await recordRetainedCreateOutcome(reference, operation, .metadataFailed(operationID: operation, eventSource: source)) }
+        }
+        if confirmed { settleKeptDraft(reference, resolution: .saved) }
+    }
+    func settleKeptDraft(_ reference: RetainedDraftReference, resolution: RetainedDraftResolution) {
+        guard retainedCreateOperations[reference] == nil, keptDrafts.contains(where: { $0.reference == reference }),
+              settlingKeptDrafts.insert(reference).inserted else { return }
+        let write = onSettleRetainedDraft
+        let store = (application as? NativeBoardApplication)?.retainedDrafts
+        Task { [weak self] in
+            let result: RetainedDraftWriteResult
+            if let write { result = await write(reference, resolution) }
+            else if let store { result = await store.settle(reference, resolution: resolution) }
+            else { result = .done }
+            guard let self, !self.disposed else { return }
+            self.settlingKeptDrafts.remove(reference)
+            if result == .done || resolution == .saved {
+                self.keptDrafts.removeAll { $0.reference == reference }
+                if resolution == .discarded {
+                    let keys = self.retainedForms.filter { $0.value.restored == reference }.map(\.key)
+                    for key in keys { self.clearDraft(key) }
+                    self.displacedRetainedForms = self.displacedRetainedForms.filter { $0.value.restored != reference }
+                    if self.restoredNotes?.reference == reference { self.clearDraft(.notes) }
+                }
+            }
+            self.onKeptDraftsChanged?()
+        }
+    }
+    func captureRetainedNotes() -> RetainedDraftEntry? { retainedNotes?.captured }
+    @discardableResult func restoreRetainedNotes(_ entry: RetainedDraftEntry) -> Bool {
+        guard case .notes(let fields) = entry.fields, state.drafts[.notes] == nil,
+              case .fields(.notes(let baseline)) = entry.baseline, base.board.notes == baseline.text,
+              entry.submission == .unsubmitted || entry.submission == .notCommitted else { return false }
+        notesTimer?.cancel(); notesTimer = nil
+        restoredNotes = entry; retainedNotes = RetainedEditingSession(restoring: entry)
+        notesGeneration += 1
+        state.drafts[.notes] = .text(TextDraft(text: fields.text))
+        publish([.drafts], affected: [.notes])
+        return true
+    }
+    func saveRetainedNotes() -> OperationHandle? {
+        guard restoredNotes != nil, canSaveRetained(retainedNotes) else { return nil }
+        return startNotes(explicit: true)
+    }
     @discardableResult func send(_ intent: UserIntent) -> OperationHandle? {
         guard !disposed else { return nil }
         switch intent {
@@ -128,9 +315,10 @@ enum ProjectPalette {
             if case .edit(.notes, _) = command { return startNotes() }
             return submit(command, feedback: feedback)
         case .reconcile(let id): reconcile(id); return nil
-        case .selectDay(let day): state.view.selectedDay = day; state.view.followingToday = false
-        case .followToday: state.view.selectedDay = base.clock.today; state.view.followingToday = true; state.view.month = month(of: base.clock.today)
+        case .selectDay(let day): agendaRequest = nil; state.view.selectedDay = day; state.view.followingToday = false
+        case .followToday: agendaRequest = nil; state.view.selectedDay = base.clock.today; state.view.followingToday = true; state.view.month = month(of: base.clock.today)
         case .movePeriod(let delta):
+            agendaRequest = nil
             var calendar = Calendar(identifier: .gregorian); calendar.timeZone = TimeZone(secondsFromGMT: 0)!
             if state.view.mode == .week {
                 let offset = delta.multipliedReportingOverflow(by: 7)
@@ -142,12 +330,15 @@ enum ProjectPalette {
                 if let date = calendar.date(byAdding: .month, value: delta, to: value), let day = DateOnly(date: date, timeZone: calendar.timeZone) { state.view.month = month(of: day) }
             }
             state.view.followingToday = false
-        case .setMode(let mode): state.view.mode = mode
+        case .setMode(let mode): agendaRequest = nil; state.view.mode = mode
         case .searchQuery(let query): state.view.query = query
-        case .overlayOpen(let route): state.view.overlay = route
-        case .revealAgenda(let day, let anchor):
+        case .overlayOpen(let route): agendaRequest = nil; state.view.overlay = route
+        case .revealAgenda(let day, let anchor, let presentsFallback):
+            let request = UUID()
+            agendaRequest = request
             state.view.selectedDay = day; state.view.followingToday = false; publish([.view])
-            return submit(.edit(.panel(.revealAgenda), undoable: true), fallbackAgenda: (day, anchor))
+            let fallback = presentsFallback ? AgendaFallback(day: day, anchor: anchor, request: request) : nil
+            return submit(.edit(.panel(.revealAgenda), undoable: true), fallbackAgenda: fallback)
         }
         publish([.view]); return nil
     }
@@ -199,7 +390,7 @@ enum ProjectPalette {
         preview.layout = candidate.layout; state.view.stepPreview = preview; state.snapshot.board.layout = candidate.layout
     }
     private func month(of day: DateOnly) -> DateOnly { DateOnly(String(format: "%04d-%02d-01", day.year, day.month))! }
-    private func submit(_ originalCommand: BoardCommand, feedback explicitFeedback: PresentationFeedback? = nil, fallbackAgenda: (DateOnly, PresentationAnchor?)? = nil, notesGeneration: Int? = nil, didEndStepPreview: Bool = false) -> OperationHandle? {
+    private func submit(_ originalCommand: BoardCommand, feedback explicitFeedback: PresentationFeedback? = nil, fallbackAgenda: AgendaFallback? = nil, notesGeneration: Int? = nil, didEndStepPreview: Bool = false, operationID: UUID? = nil) -> OperationHandle? {
         // Calendar and accounts share the same permission request, even in one turn.
         if case .connect = originalCommand, let active = entries.first(where: { if case .connect = $0.command { true } else { false } }) {
             return handles[active.id]
@@ -223,7 +414,7 @@ enum ProjectPalette {
             setError(AppFailure(code: .busyRetry, messageKey: "error.busy_retry", retryable: true))
             publish(endedStepPreview ? [.board, .view, .error] : [.error]); return nil
         }
-        let id = UUID(), context = OperationContext(id: id, sessionID: base.sessionID, baseRevision: base.boardRevision)
+        let id = operationID ?? UUID(), context = OperationContext(id: id, sessionID: base.sessionID, baseRevision: base.boardRevision)
         let edit: BoardEdit?; let undoable: Bool
         if case .edit(let value, let undo) = command { edit = value; undoable = undo }
         else {
@@ -247,7 +438,8 @@ enum ProjectPalette {
             default: affected = []
             }
         }
-        let feedback = explicitFeedback ?? defaultFeedback(command)
+        let defaults = defaultFeedback(command)
+        let feedback = explicitFeedback ?? defaults
         var previousPreference: Bool?
         if case .notification(let target, _) = command {
             switch target { case .focus: previousPreference = state.snapshot.board.settings.focus.notifyOnFinish
@@ -263,13 +455,13 @@ enum ProjectPalette {
             var eventInverse: EventPreviewInverse?
             if case .saveEvent(let input) = command { eventInverse = EventPreviewInverse(input: input, operationID: id, before: state.snapshot.calendar, after: projected.calendar) }
             undoPreview = UndoPreview(source: id, affected: affected, inverse: PreviewInverse(before: state.snapshot.board, after: projected.board), eventInverse: eventInverse, deadline: deadline.overflow ? Int64.max : deadline.partialValue)
-            state.toast = PresentationToast(source: id, messageKey: feedback.messageKey, values: feedback.values, continuousDeadlineMilliseconds: undoPreview!.deadline, undoable: true)
-            toastTimer?.cancel(); toastTimer = scheduler.schedule(after: 8) { [weak self] in self?.expireToast(force: true) }
+            state.toast = PresentationToast(source: id, messageKey: feedback.messageKey, values: feedback.values, continuousDeadlineMilliseconds: undoPreview!.deadline, undoable: true, showsUndoAction: defaults.showsUndoAction || feedback.showsUndoAction)
+            toastTimer?.cancel(); toastTimer = scheduler.schedule(after: 8) { [weak self] in self?.expireToast(hideFeedback: true) }
         } else if case .saveEvent(.calendarCreate(let draft, _)) = command, draft.recurrence != nil {
             undoPreview = nil
             let deadline = base.clock.continuousMilliseconds.addingReportingOverflow(8000)
             state.toast = PresentationToast(source: id, messageKey: feedback.messageKey, values: feedback.values, continuousDeadlineMilliseconds: deadline.overflow ? Int64.max : deadline.partialValue, undoable: false)
-            toastTimer?.cancel(); toastTimer = scheduler.schedule(after: 8) { [weak self] in self?.expireToast(force: true) }
+            toastTimer?.cancel(); toastTimer = scheduler.schedule(after: 8) { [weak self] in self?.expireToast(hideFeedback: true) }
         }
         let focusAdmittedAt: Instant?
         if case .focus = command { focusAdmittedAt = base.clock.now } else { focusAdmittedAt = nil }
@@ -362,6 +554,11 @@ enum ProjectPalette {
         if let snapshot = receipt.snapshot { accept(snapshot) }
         else { accept(application.current) }
         var entry = entries[i]
+        if case .edit(.notes(let text), _) = entry.command {
+            let confirmed = retainedNotes?.finish(id, receipt: receipt) == true
+            if confirmed, let reference = restoredNotes?.reference { settleKeptDraft(reference, resolution: .saved) }
+            if case .success = receipt { retainedNotes?.replaceBaseline(.notes(.init(text: text))) }
+        }
         switch receipt {
         case .failure(let error, _):
             receiveFailure(error, from: entry); entry.failure = error
@@ -375,14 +572,20 @@ enum ProjectPalette {
                 if undoPreview?.source == id { undoPreview = nil; state.toast = nil }
                 if error.retryable || error.code == .boardConflict { recovery.append(entry); if recovery.count > Self.recoveryLimit { recovery.removeFirst() } }
             }
-            if let (day, anchor) = entry.fallbackAgenda { state.view.overlay = .agenda(day, anchor) }
+            if let fallback = entry.fallbackAgenda, agendaRequest == fallback.request {
+                agendaRequest = nil
+                state.view.overlay = .agenda(fallback.day, fallback.anchor)
+            }
         case .success(let result, _):
             receiveCalendarSuccess(result, from: entry)
             if case .edit(.notes(let saved), _) = entry.command,
-               entry.notesGeneration == notesGeneration, state.drafts[.notes]?.textValue?.text == saved { state.drafts.removeValue(forKey: .notes) }
+               entry.notesGeneration == notesGeneration, state.drafts[.notes]?.textValue?.text == saved {
+                state.drafts.removeValue(forKey: .notes); retainedNotes = nil; restoredNotes = nil
+            }
             if state.toast?.source == id {
                 if case .eventSaved(let saved) = result {
-                    state.toast?.messageKey = saved.warning == nil ? (entry.feedback?.messageKey == "toast.event_moving" ? "toast.event_moved" : "toast.event_saved") : "error.partial_eventkit"
+                    let movingEvent = entry.feedback?.messageKey == "toast.event_moved"
+                    state.toast?.messageKey = saved.warning == nil ? (movingEvent ? "toast.event_moved" : "toast.event_saved") : "error.partial_eventkit"
                     state.toast?.values["calendar"] = saved.savedEvent.item.calendarTitle
                     undoPreview?.eventInverse?.after = saved.savedEvent
                 } else {
@@ -423,6 +626,7 @@ enum ProjectPalette {
             rebuild(); publish([.external])
         case .action(.openSettings(let id)):
             guard !seenActions.contains(id) else { return }; seenActions.append(id); if seenActions.count > 32 { seenActions.removeFirst() }
+            agendaRequest = nil
             state.view.overlay = .settings; publish([.view])
         }
     }
@@ -484,16 +688,25 @@ enum ProjectPalette {
     }
     private func scheduleNotes() {
         notesTimer?.cancel()
-        guard state.drafts[.notes]?.textValue?.isComposing == false else { return }
+        guard restoredNotes == nil, state.drafts[.notes]?.textValue?.isComposing == false else { return }
         notesTimer = scheduler.schedule(after: 0.15) { [weak self] in _ = self?.startNotes() }
     }
-    private func startNotes() -> OperationHandle? {
+    private func startNotes(explicit: Bool = false) -> OperationHandle? {
         notesTimer?.cancel(); notesTimer = nil
+        guard restoredNotes == nil || explicit else { return nil }
         guard let draft = state.drafts[.notes]?.textValue, !draft.isComposing,
               !entries.contains(where: { $0.affected.contains(.notes) }) else { return nil }
-        if draft.text == base.board.notes { state.drafts.removeValue(forKey: .notes); publish([.drafts], affected: [.notes]); return nil }
+        if draft.text == base.board.notes, !explicit {
+            state.drafts.removeValue(forKey: .notes); retainedNotes = nil
+            publish([.drafts], affected: [.notes]); return nil
+        }
         recovery.removeAll { $0.affected.contains(.notes) }
-        return submit(.edit(.notes(draft.text), undoable: false), notesGeneration: notesGeneration)
+        let handle = submit(.edit(.notes(draft.text), undoable: false), notesGeneration: notesGeneration)
+        if let handle {
+            retainedNotes?.begin(handle)
+            latestRetainedNotesHandle = retainedNotes?.drainHandle
+        }
+        return handle
     }
     func flushNotes() async -> CommandReceipt {
         notesTimer?.cancel(); notesTimer = nil
@@ -503,6 +716,7 @@ enum ProjectPalette {
             let receipt = await handle.settled.value; settle(handle.id, receipt: receipt)
             if case .failure = receipt { return receipt.compact }
         }
+        if restoredNotes != nil { return await application.flush() }
         if let handle = startNotes() {
             let receipt = await handle.settled.value; settle(handle.id, receipt: receipt)
             if case .failure = receipt { return receipt.compact }
@@ -516,11 +730,13 @@ enum ProjectPalette {
         }
         return await application.flush()
     }
-    private func expireToast(force: Bool = false) {
-        guard let deadline = undoPreview?.deadline ?? state.toast?.continuousDeadlineMilliseconds,
-              force || base.clock.continuousMilliseconds >= deadline else { return }
+    private func expireToast(hideFeedback: Bool = false) {
+        guard let deadline = undoPreview?.deadline ?? state.toast?.continuousDeadlineMilliseconds else { return }
+        let deadlineReached = base.clock.continuousMilliseconds >= deadline
+        guard hideFeedback || deadlineReached else { return }
         state.toast = nil
-        if undoPreview?.requested == false { undoPreview = nil }
+        // The feedback timer can fire before the application publishes its continuous clock.
+        if deadlineReached, undoPreview?.requested == false { undoPreview = nil }
         toastTimer?.cancel(); toastTimer = nil; publish([.toast])
     }
     private func apply(_ command: BoardCommand, operationID: UUID, focusAdmittedAt: Instant? = nil, projectionSchedules: [UUID: UUID] = [:], to snapshot: inout BoardSnapshot) {
@@ -541,12 +757,13 @@ enum ProjectPalette {
     private func defaultFeedback(_ command: BoardCommand) -> PresentationFeedback {
         let key: String
         switch command {
-        case .edit(.project(.delete), _): key = "toast.project_deleted"
-        case .edit(.countdown(.delete), _): key = "toast.dday_deleted"
+        case .edit(.project(.delete), _): return PresentationFeedback(messageKey: "toast.project_deleted", showsUndoAction: true)
+        case .edit(.countdown(.delete), _): return PresentationFeedback(messageKey: "toast.dday_deleted", showsUndoAction: true)
         case .edit(.project(.create), _): key = "toast.project_added"
         case .edit(.countdown(.create), _): key = "toast.countdown_added"
-        case .edit(.panel(.deleteSubscription), _): key = "toast.sub_deleted"
-        case .edit(.panel(.deleteTodo), _): key = "toast.todo_deleted"
+        case .edit(.panel(.deleteSubscription), _): return PresentationFeedback(messageKey: "toast.sub_deleted", showsUndoAction: true)
+        case .edit(.panel(.deleteTodo), _): return PresentationFeedback(messageKey: "toast.todo_deleted", showsUndoAction: true)
+        case .edit(.panel(.updateSubscription), _): return PresentationFeedback(messageKey: "toast.event_saving", showsUndoAction: true)
         case .edit(.panel(.deleteHabit), _): key = "toast.habit_deleted"
         case .edit(.eventProject, _): key = "toast.project_linked"
         case .edit(.pin(_, let pinned), _): key = pinned ? "toast.pinned" : "toast.unpinned"
@@ -569,5 +786,9 @@ enum ProjectPalette {
         disposed = true
         observation?.cancel(); observation = nil; notesTimer?.cancel(); notesTimer = nil; toastTimer?.cancel(); toastTimer = nil
         observers = []; handles = [:]; entries = []; recovery = []; undoPreview = nil; state.drafts = [:]; state.pending = []
+        retainedNotes = nil; restoredNotes = nil; retainedForms = [:]; displacedRetainedForms = [:]; latestRetainedNotesHandle = nil
+        onReviewRetainedDraft = nil; onRequestDiscardRetainedDraft = nil
+        onKeptDraftsChanged = nil; onSettleRetainedDraft = nil; lookupRetainedEventSource = nil
+        markRetainedCreateSubmitted = nil; recordRetainedCreateOutcome = nil
     }
 }

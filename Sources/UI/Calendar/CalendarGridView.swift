@@ -175,6 +175,13 @@ private struct CalendarRenderKey: Equatable {
         let numberSize = board.settings.compact ? NativeSize.dayNumberCompact : NativeSize.dayNumber
         let chipHeight = board.settings.compact ? CalendarMetrics.compactChip : CalendarMetrics.comfortableChip
         let pitch = chipHeight + CalendarMetrics.chipGap
+        let eventInset = NativeSpace.xs + numberSize + NativeSpace.xs
+        func eventCapacity(in cell: CGRect) -> Int {
+            // Only neighboring lanes need a gap. Leave room for the last chip and the grid line.
+            let available = cell.height - eventInset - NativeSpace.xxs
+            guard available >= chipHeight else { return 0 }
+            return 1 + Int((available - chipHeight) / pitch)
+        }
         var byDay: [DateOnly: [EventRecord]] = [:], eventRanges: [String: ClosedRange<DateOnly>] = [:]
         var todosByDay: [DateOnly: [Todo]] = [:]
         for todo in datedTodos { if let due = todo.dueDate { todosByDay[due, default: []].append(todo) } }
@@ -199,8 +206,7 @@ private struct CalendarRenderKey: Equatable {
             let number = CGRect(x: numberX, y: top, width: min(numberSize, max(0, addX - numberX)), height: min(numberSize, max(0, rect.maxY - top)))
             var accessible = context.text("a11y.day", values: ["date": dateLabel, "count": String(count)])
             if todoCount > 0 { accessible += " · " + context.text("todo.title") + " \(todoCount)" }
-            let available = rect.maxY - (rect.minY + NativeSpace.xs + numberSize + NativeSpace.xs) - NativeSpace.xs
-            if available < pitch, count + todoCount > 0 { zeroOverflowDays.insert(day); accessible += " · " + context.text("toolbar.more_events", values: ["0": String(count + todoCount)]) }
+            if eventCapacity(in: rect) == 0, count + todoCount > 0 { zeroOverflowDays.insert(day); accessible += " · " + context.text("toolbar.more_events", values: ["0": String(count + todoCount)]) }
             output.append(NativeRenderItem(id: id, rect: number, label: accessible, kind: .row, value: day.description, interactionRect: number, minimumTarget: 0))
             cellDays[id] = day; dayNumbers[id] = (day, day == next.today, day.month == next.month.month && day.year == next.month.year)
             let addID = "action.add.\(day)"
@@ -222,8 +228,8 @@ private struct CalendarRenderKey: Equatable {
         for (row, week) in weeks.enumerated() {
             let firstIndex = row * 7; guard firstIndex < rects.count else { continue }
             let rowRect = rects[firstIndex]
-            let eventTop = rowRect.minY + NativeSpace.xs + numberSize + NativeSpace.xs
-            let capacity = max(0, Int((rowRect.maxY - eventTop - NativeSpace.xs) / pitch))
+            let eventTop = rowRect.minY + eventInset
+            let capacity = eventCapacity(in: rowRect)
             let daily = (0..<7).map { column in days[firstIndex + column].flatMap { byDay[$0] } ?? [] }
             let tasks = (0..<7).map { column in days[firstIndex + column].flatMap { todosByDay[$0] } ?? [] }
             let packed = NativeCalendarLayout.pack(week, dailyCounts: (0..<7).map { daily[$0].count + tasks[$0].count }, capacity: capacity)
@@ -474,7 +480,11 @@ private struct CalendarRenderKey: Equatable {
             if let record = context.presentation.state.snapshot.calendar.records.first(where: { $0.id == dragged.id }), record.item.writable,
                let target, let zone = TimeZone(identifier: context.presentation.state.snapshot.clock.timeZone),
                DateOnly(date: record.item.start, timeZone: zone) != target, let draft = NativeCalendarLayout.shift(record, to: target, timeZone: zone) {
-                context.presentation.send(.command(.saveEvent(.calendarEdit(EventIdentity(id: record.id), expectedVersion: record.version, draft, MetadataPatch())), feedback: PresentationFeedback(messageKey: "toast.event_moving", values: ["date": DayMath.text(target.date(in: zone), format: "MMM d", timeZone: zone)])))
+                let language = context.presentation.state.snapshot.board.settings.language
+                let locale = Locale(identifier: language == .ko ? "ko_KR" : "en_US")
+                let dateLabel = DayMath.text(target.date(in: zone), format: language == .ko ? "M월 d일" : "MMM d", timeZone: zone, locale: locale)
+                let feedback = PresentationFeedback(messageKey: "toast.event_moved", values: ["date": dateLabel], showsUndoAction: true)
+                context.presentation.send(.command(.saveEvent(.calendarEdit(EventIdentity(id: record.id), expectedVersion: record.version, draft, MetadataPatch())), feedback: feedback))
                 context.presentation.send(.selectDay(target))
             }
             needsDisplay = true; return

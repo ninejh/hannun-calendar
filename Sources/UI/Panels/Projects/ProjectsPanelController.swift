@@ -117,7 +117,7 @@ struct ProjectScrollHint: Equatable {
 }
 
 /// A stable controller moves between slots without replacing its editor, scroll or local disclosure state.
-@MainActor final class ProjectsPanelController: PanelController {
+@MainActor final class ProjectsPanelController: PanelController, RetainedDraftPanel {
     let panelID: PanelID = .projects
     var view: NSView { surface }
     let context: BoardScreenContext
@@ -649,19 +649,32 @@ struct ProjectScrollHint: Equatable {
         }
         retainedMenu = menu; return menu.menu
     }
-    private func openEditor(project: Project?) {
+    func refreshRetainedDraftCapture() { _ = editor?.captureRetainedDraft() }
+    func showRetainedIssue(_ entry: RetainedDraftEntry, issue: RetainedDraftIssue) -> Bool {
+        editor?.showRetainedIssue(entry, issue: issue) == true
+    }
+    func restoreRetainedDraft(_ entry: RetainedDraftEntry, from anchor: NSView) -> Bool {
+        guard entry.kind == .project, editor?.canDismiss != false else { return false }
+        let project = context.presentation.retainedDraftModel?.retainedOriginalSnapshot.board.projects.first { .local(.project, $0.id) == entry.identity }
+        guard entry.mode == .new || project != nil else { return false }
+        openEditor(project: project, retained: entry, anchor: anchor)
+        return editor != nil
+    }
+    private func openEditor(project: Project?, retained entry: RetainedDraftEntry? = nil, anchor: NSView? = nil) {
         guard editor?.canDismiss != false else { return }
-        closeEditor(); let id = project?.id ?? UUID()
-        let editor = ProjectDeadlineEditor(context: context, kind: .project, id: id, title: project?.title ?? "", day: project?.targetDay, status: project?.status ?? .active, colorHex: project?.colorHex, creating: project == nil) { [weak self] title, day, status in
+        if entry == nil, let project, context.presentation.retainedDraftModel?.reviewKeptDraft(.local(.project, project.id)) == true { return }
+        closeEditor(); let id = project?.id ?? entry?.id ?? UUID()
+        let editor = ProjectDeadlineEditor(context: context, kind: .project, id: id, title: project?.title ?? "", day: project?.targetDay, status: project?.status ?? .active, colorHex: project?.colorHex, creating: project == nil, retained: entry) { [weak self] title, day, status in
             guard let self else { return nil }
             if project == nil {
-                let color = self.editor?.colorWasChanged == true ? self.editor!.selectedColorHex : ProjectPalette.next(among: self.context.presentation.state.snapshot.board.projects)
+                let color = (entry != nil || self.editor?.colorWasChanged == true) ? self.editor!.selectedColorHex : ProjectPalette.next(among: self.context.presentation.state.snapshot.board.projects)
                 return self.save(.project(.create(ProjectInput(id: id, title: title, status: status, targetDay: day, colorHex: color))), feedback: "toast.project_added")
             }
             let color = self.editor?.selectedColorHex ?? project!.colorHex
             return self.save(.project(.update(id: id, patch: ProjectPatch(title: project?.title == title ? .unchanged : .set(title), targetDay: project?.targetDay == day ? .unchanged : .set(day), colorHex: project?.colorHex == color ? .unchanged : .set(color)))), feedback: project?.targetDay != day ? "toast.project_target" : "toast.renamed")
         }
         self.editor = editor; editor.onClose = { [weak self, weak editor] in if self?.editor === editor { self?.closeEditor() } }
+        if surface.isHiddenOrHasHiddenAncestor, let anchor { editor.show(relativeTo: anchor.bounds, of: anchor); return }
         let action = project.map { "project." + $0.id.uuidString.lowercased() + ".title" }
         if let rect = content.items.first(where: { $0.id == action })?.rect {
             // AppKit will not show a popover anchored outside the scroll viewport.

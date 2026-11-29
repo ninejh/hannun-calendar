@@ -1,0 +1,830 @@
+{
+  "fixtureVersion": 1,
+  "metadata": {
+    "currencyMinorUnits": {
+      "KRW": 0,
+      "USD": 2,
+      "EUR": 2,
+      "JPY": 0,
+      "GBP": 2,
+      "CNY": 2,
+      "CAD": 2,
+      "AUD": 2,
+      "CHF": 2,
+      "HKD": 2,
+      "SGD": 2,
+      "INR": 2,
+      "NZD": 2,
+      "TWD": 2,
+      "THB": 2,
+      "VND": 0
+    },
+    "amountScale": 4,
+    "fxScale": 8,
+    "rounding": "halfUp",
+    "accumulatorMaxDigits": 37
+  },
+  "summaries": [
+    {
+      "name": "empty",
+      "subscriptions": [],
+      "rates": {
+        "state": "unavailable",
+        "entries": []
+      },
+      "expected": {
+        "byCurrency": [],
+        "krwMonthlyAmount": "0",
+        "complete": true,
+        "missingCurrencies": [],
+        "rateDates": [],
+        "fetchedAt": null,
+        "state": "fresh",
+        "oldestPairFetchedAt": null
+      }
+    },
+    {
+      "name": "yearly-divide-12",
+      "subscriptions": [
+        {
+          "amount": "12000",
+          "currency": "KRW",
+          "cycle": "yearly"
+        }
+      ],
+      "rates": {
+        "state": "unavailable",
+        "entries": []
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "KRW",
+            "monthlyAmount": "1000"
+          }
+        ],
+        "krwMonthlyAmount": "1000",
+        "complete": true,
+        "missingCurrencies": [],
+        "rateDates": [],
+        "fetchedAt": null,
+        "state": "fresh",
+        "oldestPairFetchedAt": null
+      }
+    },
+    {
+      "name": "weekly-52-divide-12",
+      "subscriptions": [
+        {
+          "amount": "2500",
+          "currency": "KRW",
+          "cycle": "weekly"
+        }
+      ],
+      "rates": {
+        "state": "unavailable",
+        "entries": []
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "KRW",
+            "monthlyAmount": "10833"
+          }
+        ],
+        "krwMonthlyAmount": "10833",
+        "complete": true,
+        "missingCurrencies": [],
+        "rateDates": [],
+        "fetchedAt": null,
+        "state": "fresh",
+        "oldestPairFetchedAt": null
+      }
+    },
+    {
+      "name": "aggregate-before-rounding",
+      "subscriptions": [
+        {
+          "amount": "0.01",
+          "currency": "USD",
+          "cycle": "yearly"
+        },
+        {
+          "amount": "0.01",
+          "currency": "USD",
+          "cycle": "yearly"
+        },
+        {
+          "amount": "0.01",
+          "currency": "USD",
+          "cycle": "yearly"
+        },
+        {
+          "amount": "0.01",
+          "currency": "USD",
+          "cycle": "yearly"
+        },
+        {
+          "amount": "0.01",
+          "currency": "USD",
+          "cycle": "yearly"
+        },
+        {
+          "amount": "0.01",
+          "currency": "USD",
+          "cycle": "yearly"
+        }
+      ],
+      "rates": {
+        "state": "unavailable",
+        "entries": []
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "USD",
+            "monthlyAmount": "0.01"
+          }
+        ],
+        "krwMonthlyAmount": null,
+        "complete": false,
+        "missingCurrencies": [
+          "USD"
+        ],
+        "rateDates": [],
+        "fetchedAt": null,
+        "state": "unavailable",
+        "oldestPairFetchedAt": null
+      }
+    },
+    {
+      "name": "half-up-krw",
+      "subscriptions": [
+        {
+          "amount": "6",
+          "currency": "KRW",
+          "cycle": "yearly"
+        }
+      ],
+      "rates": {
+        "state": "unavailable",
+        "entries": []
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "KRW",
+            "monthlyAmount": "1"
+          }
+        ],
+        "krwMonthlyAmount": "1",
+        "complete": true,
+        "missingCurrencies": [],
+        "rateDates": [],
+        "fetchedAt": null,
+        "state": "fresh",
+        "oldestPairFetchedAt": null
+      }
+    },
+    {
+      "name": "below-half",
+      "subscriptions": [
+        {
+          "amount": "5.9999",
+          "currency": "KRW",
+          "cycle": "yearly"
+        }
+      ],
+      "rates": {
+        "state": "unavailable",
+        "entries": []
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "KRW",
+            "monthlyAmount": "0"
+          }
+        ],
+        "krwMonthlyAmount": "0",
+        "complete": true,
+        "missingCurrencies": [],
+        "rateDates": [],
+        "fetchedAt": null,
+        "state": "fresh",
+        "oldestPairFetchedAt": null
+      }
+    },
+    {
+      "name": "all-unconverted",
+      "subscriptions": [
+        {
+          "amount": "12",
+          "currency": "USD",
+          "cycle": "monthly"
+        }
+      ],
+      "rates": {
+        "state": "unavailable",
+        "entries": []
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "USD",
+            "monthlyAmount": "12.00"
+          }
+        ],
+        "krwMonthlyAmount": null,
+        "complete": false,
+        "missingCurrencies": [
+          "USD"
+        ],
+        "rateDates": [],
+        "fetchedAt": null,
+        "state": "unavailable",
+        "oldestPairFetchedAt": null
+      }
+    },
+    {
+      "name": "partial-krw",
+      "subscriptions": [
+        {
+          "amount": "1000",
+          "currency": "KRW",
+          "cycle": "monthly"
+        },
+        {
+          "amount": "12",
+          "currency": "USD",
+          "cycle": "monthly"
+        },
+        {
+          "amount": "24",
+          "currency": "EUR",
+          "cycle": "monthly"
+        }
+      ],
+      "rates": {
+        "state": "fresh",
+        "entries": [
+          {
+            "currency": "USD",
+            "krwPerUnit": "1300.12345678",
+            "rateDate": "2026-10-23",
+            "fetchedAt": "2026-10-24T00:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "EUR",
+            "monthlyAmount": "24.00"
+          },
+          {
+            "currency": "KRW",
+            "monthlyAmount": "1000"
+          },
+          {
+            "currency": "USD",
+            "monthlyAmount": "12.00"
+          }
+        ],
+        "krwMonthlyAmount": "16601",
+        "complete": false,
+        "missingCurrencies": [
+          "EUR"
+        ],
+        "rateDates": [
+          "2026-10-23"
+        ],
+        "fetchedAt": "2026-10-24T00:00:00.000Z",
+        "state": "fresh",
+        "oldestPairFetchedAt": "2026-10-24T00:00:00.000Z"
+      }
+    },
+    {
+      "name": "all-pairs",
+      "subscriptions": [
+        {
+          "amount": "10.0001",
+          "currency": "USD",
+          "cycle": "weekly"
+        },
+        {
+          "amount": "19.9999",
+          "currency": "EUR",
+          "cycle": "yearly"
+        },
+        {
+          "amount": "1000",
+          "currency": "KRW",
+          "cycle": "monthly"
+        }
+      ],
+      "rates": {
+        "state": "fresh",
+        "entries": [
+          {
+            "currency": "USD",
+            "krwPerUnit": "1300.12345678",
+            "rateDate": "2026-10-23",
+            "fetchedAt": "2026-10-24T00:00:00.000Z"
+          },
+          {
+            "currency": "EUR",
+            "krwPerUnit": "1500.00000001",
+            "rateDate": "2026-10-23",
+            "fetchedAt": "2026-10-22T00:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "EUR",
+            "monthlyAmount": "1.67"
+          },
+          {
+            "currency": "KRW",
+            "monthlyAmount": "1000"
+          },
+          {
+            "currency": "USD",
+            "monthlyAmount": "43.33"
+          }
+        ],
+        "krwMonthlyAmount": "59839",
+        "complete": true,
+        "missingCurrencies": [],
+        "rateDates": [
+          "2026-10-23"
+        ],
+        "fetchedAt": "2026-10-22T00:00:00.000Z",
+        "state": "fresh",
+        "oldestPairFetchedAt": "2026-10-22T00:00:00.000Z"
+      }
+    },
+    {
+      "name": "stale-used-pair",
+      "subscriptions": [
+        {
+          "amount": "12",
+          "currency": "USD",
+          "cycle": "monthly"
+        }
+      ],
+      "rates": {
+        "state": "stale",
+        "entries": [
+          {
+            "currency": "USD",
+            "krwPerUnit": "1300",
+            "rateDate": "2026-10-23",
+            "fetchedAt": "2026-10-24T00:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "USD",
+            "monthlyAmount": "12.00"
+          }
+        ],
+        "krwMonthlyAmount": "15600",
+        "complete": true,
+        "missingCurrencies": [],
+        "rateDates": [
+          "2026-10-23"
+        ],
+        "fetchedAt": "2026-10-24T00:00:00.000Z",
+        "state": "stale",
+        "oldestPairFetchedAt": "2026-10-24T00:00:00.000Z"
+      }
+    },
+    {
+      "name": "off-retains-pair",
+      "subscriptions": [
+        {
+          "amount": "12",
+          "currency": "USD",
+          "cycle": "monthly"
+        }
+      ],
+      "rates": {
+        "state": "off",
+        "entries": [
+          {
+            "currency": "USD",
+            "krwPerUnit": "1300",
+            "rateDate": "2026-10-23",
+            "fetchedAt": "2026-10-24T00:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "USD",
+            "monthlyAmount": "12.00"
+          }
+        ],
+        "krwMonthlyAmount": "15600",
+        "complete": true,
+        "missingCurrencies": [],
+        "rateDates": [
+          "2026-10-23"
+        ],
+        "fetchedAt": "2026-10-24T00:00:00.000Z",
+        "state": "off",
+        "oldestPairFetchedAt": "2026-10-24T00:00:00.000Z"
+      }
+    },
+    {
+      "name": "krw-only-off",
+      "subscriptions": [
+        {
+          "amount": "1000",
+          "currency": "KRW",
+          "cycle": "monthly"
+        }
+      ],
+      "rates": {
+        "state": "off",
+        "entries": []
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "KRW",
+            "monthlyAmount": "1000"
+          }
+        ],
+        "krwMonthlyAmount": "1000",
+        "complete": true,
+        "missingCurrencies": [],
+        "rateDates": [],
+        "fetchedAt": null,
+        "state": "off",
+        "oldestPairFetchedAt": null
+      }
+    },
+    {
+      "name": "maximum-coefficient",
+      "subscriptions": [
+        {
+          "amount": "999999999999.9999",
+          "currency": "USD",
+          "cycle": "weekly"
+        }
+      ],
+      "rates": {
+        "state": "fresh",
+        "entries": [
+          {
+            "currency": "USD",
+            "krwPerUnit": "99999999.99999999",
+            "rateDate": "2026-10-23",
+            "fetchedAt": "2026-10-24T00:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "USD",
+            "monthlyAmount": "4333333333333.33"
+          }
+        ],
+        "krwMonthlyAmount": "433333333333333246667",
+        "complete": true,
+        "missingCurrencies": [],
+        "rateDates": [
+          "2026-10-23"
+        ],
+        "fetchedAt": "2026-10-24T00:00:00.000Z",
+        "state": "fresh",
+        "oldestPairFetchedAt": "2026-10-24T00:00:00.000Z"
+      }
+    },
+    {
+      "name": "zero-not-missing",
+      "subscriptions": [
+        {
+          "amount": "0",
+          "currency": "KRW",
+          "cycle": "monthly"
+        },
+        {
+          "amount": "0",
+          "currency": "USD",
+          "cycle": "monthly"
+        }
+      ],
+      "rates": {
+        "state": "unavailable",
+        "entries": []
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "KRW",
+            "monthlyAmount": "0"
+          },
+          {
+            "currency": "USD",
+            "monthlyAmount": "0.00"
+          }
+        ],
+        "krwMonthlyAmount": "0",
+        "complete": false,
+        "missingCurrencies": [
+          "USD"
+        ],
+        "rateDates": [],
+        "fetchedAt": null,
+        "state": "unavailable",
+        "oldestPairFetchedAt": null
+      }
+    },
+    {
+      "name": "minor-units",
+      "subscriptions": [
+        {
+          "amount": "0.5000",
+          "currency": "JPY",
+          "cycle": "monthly"
+        },
+        {
+          "amount": "1.0050",
+          "currency": "EUR",
+          "cycle": "monthly"
+        },
+        {
+          "amount": "1.0049",
+          "currency": "USD",
+          "cycle": "monthly"
+        }
+      ],
+      "rates": {
+        "state": "unavailable",
+        "entries": []
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "EUR",
+            "monthlyAmount": "1.01"
+          },
+          {
+            "currency": "JPY",
+            "monthlyAmount": "1"
+          },
+          {
+            "currency": "USD",
+            "monthlyAmount": "1.00"
+          }
+        ],
+        "krwMonthlyAmount": null,
+        "complete": false,
+        "missingCurrencies": [
+          "EUR",
+          "JPY",
+          "USD"
+        ],
+        "rateDates": [],
+        "fetchedAt": null,
+        "state": "unavailable",
+        "oldestPairFetchedAt": null
+      }
+    },
+    {
+      "name": "fx-single-round",
+      "subscriptions": [
+        {
+          "amount": "0.0001",
+          "currency": "USD",
+          "cycle": "monthly"
+        },
+        {
+          "amount": "0.0001",
+          "currency": "USD",
+          "cycle": "monthly"
+        },
+        {
+          "amount": "0.0001",
+          "currency": "USD",
+          "cycle": "monthly"
+        },
+        {
+          "amount": "0.0001",
+          "currency": "USD",
+          "cycle": "monthly"
+        }
+      ],
+      "rates": {
+        "state": "fresh",
+        "entries": [
+          {
+            "currency": "USD",
+            "krwPerUnit": "1250",
+            "rateDate": "2026-10-23",
+            "fetchedAt": "2026-10-24T00:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "byCurrency": [
+          {
+            "currency": "USD",
+            "monthlyAmount": "0.00"
+          }
+        ],
+        "krwMonthlyAmount": "1",
+        "complete": true,
+        "missingCurrencies": [],
+        "rateDates": [
+          "2026-10-23"
+        ],
+        "fetchedAt": "2026-10-24T00:00:00.000Z",
+        "state": "fresh",
+        "oldestPairFetchedAt": "2026-10-24T00:00:00.000Z"
+      }
+    }
+  ],
+  "rollover": [
+    {
+      "name": "jan31-feb",
+      "anchor": "2023-01-31",
+      "nextDate": "2023-01-31",
+      "cycle": "monthly",
+      "today": "2023-02-01",
+      "expected": "2023-02-28"
+    },
+    {
+      "name": "jan31-march-recovery",
+      "anchor": "2023-01-31",
+      "nextDate": "2023-02-28",
+      "cycle": "monthly",
+      "today": "2023-03-01",
+      "expected": "2023-03-31"
+    },
+    {
+      "name": "leap-feb",
+      "anchor": "2024-01-31",
+      "nextDate": "2024-01-31",
+      "cycle": "monthly",
+      "today": "2024-02-01",
+      "expected": "2024-02-29"
+    },
+    {
+      "name": "yearly-clamp",
+      "anchor": "2024-02-29",
+      "nextDate": "2024-02-29",
+      "cycle": "yearly",
+      "today": "2025-01-01",
+      "expected": "2025-02-28"
+    },
+    {
+      "name": "leap-restored",
+      "anchor": "2024-02-29",
+      "nextDate": "2027-02-28",
+      "cycle": "yearly",
+      "today": "2028-01-01",
+      "expected": "2028-02-29"
+    },
+    {
+      "name": "due-today",
+      "anchor": "2023-01-31",
+      "nextDate": "2023-02-28",
+      "cycle": "monthly",
+      "today": "2023-02-28",
+      "expected": "2023-02-28"
+    },
+    {
+      "name": "weekly-catchup",
+      "anchor": "2024-02-28",
+      "nextDate": "2024-02-28",
+      "cycle": "weekly",
+      "today": "2024-03-07",
+      "expected": "2024-03-13"
+    },
+    {
+      "name": "missed-years",
+      "anchor": "2020-01-31",
+      "nextDate": "2020-01-31",
+      "cycle": "monthly",
+      "today": "2026-10-25",
+      "expected": "2026-10-31"
+    },
+    {
+      "name": "day-one",
+      "anchor": "2024-01-01",
+      "nextDate": "2024-01-01",
+      "cycle": "monthly",
+      "today": "2026-10-25",
+      "expected": "2026-11-01"
+    },
+    {
+      "name": "future-kept",
+      "anchor": "2024-01-31",
+      "nextDate": "2026-11-30",
+      "cycle": "monthly",
+      "today": "2026-10-25",
+      "expected": "2026-11-30"
+    },
+    {
+      "name": "dst-civil",
+      "anchor": "2026-03-01",
+      "nextDate": "2026-03-01",
+      "cycle": "weekly",
+      "today": "2026-03-09",
+      "expected": "2026-03-15"
+    },
+    {
+      "name": "year-end",
+      "anchor": "2024-12-31",
+      "nextDate": "2024-12-31",
+      "cycle": "monthly",
+      "today": "2025-01-01",
+      "expected": "2025-01-31"
+    }
+  ],
+  "streak": [
+    {
+      "name": "empty",
+      "marks": [],
+      "today": "2026-10-25",
+      "expected": 0
+    },
+    {
+      "name": "today",
+      "marks": [
+        "2026-10-25"
+      ],
+      "today": "2026-10-25",
+      "expected": 1
+    },
+    {
+      "name": "yesterday",
+      "marks": [
+        "2026-10-24"
+      ],
+      "today": "2026-10-25",
+      "expected": 1
+    },
+    {
+      "name": "gap",
+      "marks": [
+        "2026-10-23"
+      ],
+      "today": "2026-10-25",
+      "expected": 0
+    },
+    {
+      "name": "five",
+      "marks": [
+        "2026-10-21",
+        "2026-10-22",
+        "2026-10-23",
+        "2026-10-24",
+        "2026-10-25"
+      ],
+      "today": "2026-10-25",
+      "expected": 5
+    },
+    {
+      "name": "uncheck",
+      "marks": [
+        "2026-10-21",
+        "2026-10-22",
+        "2026-10-23",
+        "2026-10-24"
+      ],
+      "today": "2026-10-25",
+      "expected": 4
+    },
+    {
+      "name": "west-future",
+      "marks": [
+        "2026-10-23",
+        "2026-10-24",
+        "2026-10-25"
+      ],
+      "today": "2026-10-24",
+      "expected": 2
+    },
+    {
+      "name": "leap",
+      "marks": [
+        "2024-02-28",
+        "2024-02-29",
+        "2024-03-01"
+      ],
+      "today": "2024-03-01",
+      "expected": 3
+    }
+  ]
+}

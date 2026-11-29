@@ -38,6 +38,8 @@ struct NativeViewportStateFile: BoardPersistence {
     let url: URL
     var defaultWeatherCityID: String? = nil
     var viewport: (() -> LayoutViewport?)? = nil
+    // Retain the launch lock for as long as the store can write to this destination.
+    var destinationLock: BoardDestinationLock? = nil
     private var file: LocalStateFile {
         LocalStateFile(url: url, defaultWeatherCityID: defaultWeatherCityID, layoutViewport: viewport?())
     }
@@ -48,9 +50,16 @@ struct NativeViewportStateFile: BoardPersistence {
 /// Application boundary shared by the native UI, test host and normal-clock private preflight.
 /// Every durable service uses this instance's store/write lane; no UI/host/WK dependency exists.
 @MainActor final class NativeBoardApplication: BoardApplication, RuntimeLifecycle {
+    @TaskLocal private static var flushingTerminationNotes = false
+    private var terminationDrainDeadline: ContinuousClock.Instant?
+    private var terminationNotesText: String?
+    private typealias RetainedEventCheck = (source: RetainedEventSource, baseline: RetainedEventBaseline)
+    private var lastRetainedEventCheck: RetainedEventCheck?
+    private var retainedEventChecks: [UUID: RetainedEventCheck] = [:]
     let sessionID = UUID()
     let configuration: ValidatedRuntimeConfiguration
     let store: BoardStore
+    let retainedDrafts: RetainedDraftStore
     let calendars: CalendarService
     let preferences: NativePreferences
     let clock: NativeApplicationClock
@@ -100,10 +109,12 @@ struct NativeViewportStateFile: BoardPersistence {
     /// Inject a synthetic store/adapters only in fake modes. Production construction is centralized
     /// in make; UI consumers receive any BoardApplication rather than these dependencies.
     init(configuration: ValidatedRuntimeConfiguration, store: BoardStore, calendars suppliedCalendars: CalendarService? = nil,
-         preferences suppliedPreferences: NativePreferences? = nil, catalog: CityCatalog? = nil) throws {
+         preferences suppliedPreferences: NativePreferences? = nil, catalog: CityCatalog? = nil,
+         retainedDraftLock: BoardDestinationLock? = nil) throws {
         let demo = configuration.adapterMode == .fake
         let preferences = suppliedPreferences ?? NativePreferences(demo: demo)
-        guard preferences.demo == demo, suppliedCalendars == nil || suppliedCalendars!.demo == demo else {
+        guard (configuration.mode == .demoMemory) == (retainedDraftLock == nil),
+              preferences.demo == demo, suppliedCalendars == nil || suppliedCalendars!.demo == demo else {
             throw AppFailure(code: .invalidRequest, field: .configuration)
         }
         guard DateOnly(date: preferences.now, timeZone: preferences.timeZone) != nil else { throw AppFailure(code: .invalidDate) }
@@ -113,6 +124,7 @@ struct NativeViewportStateFile: BoardPersistence {
         }
 #endif
         self.configuration = configuration; self.store = store; self.preferences = preferences
+        retainedDrafts = retainedDraftLock.map { RetainedDraftStore(lock: $0) } ?? RetainedDraftStore()
         calendars = suppliedCalendars ?? CalendarService(demo: demo)
         clock = NativeApplicationClock(configuration: configuration, preferences: preferences)
         panels = NativePanelServices(store: store, preferences: preferences, lane: writeLane,
@@ -155,29 +167,49 @@ struct NativeViewportStateFile: BoardPersistence {
 
     /// Configuration has already rejected test/production fallbacks before any adapters are built.
     static func make(configuration: ValidatedRuntimeConfiguration, initialState: BoardState? = nil, layoutViewport: (() -> LayoutViewport?)? = nil) throws -> NativeBoardApplication {
-        let store: BoardStore
+        var persistence: NativeViewportStateFile
         switch configuration.mode {
-        case .demoMemory: store = BoardStore(initialState: initialState ?? DemoData.state)
+        case .demoMemory:
+            return try NativeBoardApplication(configuration: configuration, store: BoardStore(initialState: initialState ?? DemoData.state))
         case .demoScratch:
             guard initialState == nil, let root = configuration.scratchDirectory else { throw AppFailure(code: .invalidRequest) }
-            store = BoardStore(persistence: NativeViewportStateFile(url: root.appendingPathComponent("board.json"), viewport: layoutViewport))
+            persistence = NativeViewportStateFile(url: root.appendingPathComponent("board.json"), viewport: layoutViewport)
         case .production:
             guard initialState == nil, let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
                 throw AppFailure(code: .invalidRequest)
             }
             let defaultCity = (try? CityCatalog())?.defaultCityID(timeZone: .current)
-            store = BoardStore(persistence: NativeViewportStateFile(url: support.appendingPathComponent("HannunCalendar/board.json"), defaultWeatherCityID: defaultCity, viewport: layoutViewport))
+            persistence = NativeViewportStateFile(url: support.appendingPathComponent("HannunCalendar/board.json"),
+                defaultWeatherCityID: defaultCity, viewport: layoutViewport)
         }
-        return try NativeBoardApplication(configuration: configuration, store: store)
+        let lock = try LocalStateFile(url: persistence.url).acquireDestinationLock()
+        persistence.destinationLock = lock
+        return try NativeBoardApplication(configuration: configuration, store: BoardStore(persistence: persistence),
+                                          retainedDraftLock: lock)
     }
     func start() { scheduler.start() }
     func stop() { scheduler.stop() }
+
+    func closeForExternalQuit(drainDeadline: ContinuousClock.Instant, notesText: String?) -> [NativeReceiptCell] {
+        terminationDrainDeadline = drainDeadline
+        terminationNotesText = notesText
+        stop()
+        return ledger.values.filter { $0.operation.writes && $0.cell?.receipt == nil }.compactMap(\.cell)
+    }
+    var hasUnsettledTerminationWork: Bool {
+        store.lastError != nil || ledger.values.contains { $0.operation.writes && !$0.retired && $0.commitment == .unknown }
+    }
+    func terminationReceiptCell(_ id: UUID) -> NativeReceiptCell? { ledger[id]?.cell }
+    func flushTerminationNotes(_ flush: () async -> CommandReceipt) async -> CommandReceipt {
+        await Self.$flushingTerminationNotes.withValue(true) { await flush() }
+    }
 
     func observe(_ receive: @escaping @MainActor (BoardUpdate) -> Void) -> ObservationToken {
         let id = UUID(); observers.append((id, receive)); receive(.snapshot(current))
         return ObservationToken { [weak self] in self?.observers.removeAll { $0.0 == id } }
     }
     private func emit(_ update: BoardUpdate) {
+        if let deadline = terminationDrainDeadline, ContinuousClock.now >= deadline { return }
         updates.append(update)
         guard !publishing else { return }
         publishing = true
@@ -191,6 +223,13 @@ struct NativeViewportStateFile: BoardPersistence {
         let operation = NativeOperation(command)
         let digest = NativeCommandDigest.command(command, revision: context.baseRevision)
         if let existing = existing(context, fingerprint: digest) { return existing }
+        if let deadline = terminationDrainDeadline {
+            guard Self.flushingTerminationNotes, ContinuousClock.now < deadline,
+                  case .edit(.notes(let text), false) = command, text == terminationNotesText else {
+                return rejected(context.id, AppFailure(code: .busyRetry))
+            }
+            terminationNotesText = nil
+        }
         let undoable: Bool
         switch command {
         case .edit(let edit, let value):
@@ -218,6 +257,18 @@ struct NativeViewportStateFile: BoardPersistence {
             blockedDeletes[context.id] = (identity.id, calendars.find(identity.id).map(DeleteSourceIdentity.init))
         }
         let entry = record(context, digest: digest, operation: operation, undoable: undoable)
+        if let checked = lastRetainedEventCheck, case .saveEvent(let input) = command {
+            let matches: Bool = switch input {
+            case .calendarEdit(let identity, let version, _, _):
+                identity.id == checked.source.recordID && version == checked.baseline.version
+            case .metadataOnly(let identity, _): identity.id == checked.source.recordID
+            case .calendarCreate: false
+            }
+            if matches {
+                retainedEventChecks[context.id] = checked
+                lastRetainedEventCheck = nil
+            }
+        }
         do {
             // Off admission is synchronous, validated against this durable revision, and token scoped.
             if case .edit(let edit, _) = command, context.baseRevision == store.state.boardRevision {
@@ -278,6 +329,7 @@ struct NativeViewportStateFile: BoardPersistence {
     }
     private func execute(_ command: BoardCommand, entry: NativeOperationRecord) async {
         defer {
+            retainedEventChecks.removeValue(forKey: entry.context.id)
             if let suspension = entry.externalSuspension { panels.external.resume(suspension); entry.externalSuspension = nil }
         }
         do {
@@ -286,13 +338,23 @@ struct NativeViewportStateFile: BoardPersistence {
             if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
             if let failure = testControls.takeFailure(entry.operation) { throw failure }
 #endif
+            if terminationDrainDeadline != nil {
+                switch command {
+                case .connect, .refresh, .refreshExternal, .open, .openAttribution:
+                    throw AppFailure(code: .busyRetry)
+                case .notification(_, true):
+                    panels.notifications.cancelPendingPreference(requestID: entry.context.id.uuidString.lowercased())
+                    throw AppFailure(code: .busyRetry)
+                default: break
+                }
+            }
             let result = try await perform(command, entry: entry)
             if case .deleteEvent = command { blockedDeletes.removeValue(forKey: entry.context.id) }
             finish(entry, .success(result, snapshot: nil))
         } catch {
             let error = NativeRuntimeErrors.normalize(error)
             if case .deleteEvent = command, error.committed != .unknown { blockedDeletes.removeValue(forKey: entry.context.id) }
-            if entry.operation != .connect && ([.eventConflict, .eventNotFound, .calendarPermission].contains(error.code) || error.committed == .unknown) {
+            if terminationDrainDeadline == nil, entry.operation != .connect && ([.eventConflict, .eventNotFound, .calendarPermission].contains(error.code) || error.committed == .unknown) {
                 await calendars.refresh(ranges: ranges, now: preferences.now, refreshSources: true)
             }
             finish(entry, .failure(error, snapshot: nil))
@@ -337,6 +399,7 @@ struct NativeViewportStateFile: BoardPersistence {
                 }
             }
             await initializeServices()
+            guard terminationDrainDeadline == nil else { throw AppFailure(code: .busyRetry) }
             let capture = await captureCalendarRefresh {
 #if HANNUN_TESTING
                 if sources {
@@ -388,9 +451,11 @@ struct NativeViewportStateFile: BoardPersistence {
             if !changed { entry.invalidated = true }
             // The requested user change is already durable. A following reconciliation failure
             // is an inline service warning, never a fabricated uncommitted user failure.
-            do { _ = try panels.focus.reconcile(.interaction); publishServiceWarning(nil) }
-            catch { publishServiceWarning(NativeRuntimeErrors.normalize(error)) }
-            panels.external.configure(ExternalConfiguration(board: store.state))
+            if terminationDrainDeadline == nil {
+                do { _ = try panels.focus.reconcile(.interaction); publishServiceWarning(nil) }
+                catch { publishServiceWarning(NativeRuntimeErrors.normalize(error)) }
+                panels.external.configure(ExternalConfiguration(board: store.state))
+            }
             let removed = DeletedRefs(projects: deletedIDs(before.projects, store.state.projects),
                                       countdowns: deletedIDs(before.milestones, store.state.milestones),
                                       panels: PanelDeletedRefs(
@@ -499,11 +564,16 @@ struct NativeViewportStateFile: BoardPersistence {
     }
     func load(_ range: DisplayRange?) async -> CommandReceipt {
         do {
+            guard terminationDrainDeadline == nil else { throw AppFailure(code: .busyRetry) }
             if let range { try setRange(range) }
             await initializeServices()
             await panels.notifications.observePermission(.interaction)
+            guard terminationDrainDeadline == nil else { throw AppFailure(code: .busyRetry) }
             let capture = await captureCalendarRefresh {
                 await calendars.refresh(ranges: ranges, now: preferences.now)
+            }
+            if !loaded, store.canSave, terminationDrainDeadline == nil {
+                await retainedDrafts.reconcileSavedTodoCreates(store.state.todos)
             }
             if let error = calendars.error {
                 let code = AppFailureCode(rawValue: error) ?? .calendarUnavailable
@@ -537,6 +607,7 @@ struct NativeViewportStateFile: BoardPersistence {
         current.environment = environment; emit(.environment(environment))
     }
     private func publishSnapshot() {
+        if let deadline = terminationDrainDeadline, ContinuousClock.now >= deadline { return }
         let nextSequence = current.sequence + 1
         let calendarRefreshedAt = current.calendarRefreshedAt
         do {
@@ -645,6 +716,7 @@ struct NativeViewportStateFile: BoardPersistence {
     func requestUndo(source id: UUID, context: OperationContext) -> OperationHandle {
         let digest = NativeCommandDigest.undo(id, revision: context.baseRevision)
         if let existing = existing(context, fingerprint: digest) { return existing }
+        guard terminationDrainDeadline == nil else { return rejected(context.id, AppFailure(code: .busyRetry)) }
         guard ledger.count < 20000 else { return rejected(context.id, AppFailure(code: .busyRetry)) }
         let entry = record(context, digest: digest, operation: .requestUndo, undoable: false)
         do {
@@ -744,17 +816,43 @@ struct NativeViewportStateFile: BoardPersistence {
                        continuousDeadlineMilliseconds: entry.received.continuousMilliseconds.addingReportingOverflow(8000).partialValue,
                        kind: kind)
     }
+    func lookupRetainedEventSource(_ source: RetainedEventSource, _ baseline: RetainedEventBaseline) async -> Result<EventRecord, AppFailure> {
+        do {
+            let record = try await checkRetainedEvent((source, baseline))
+            lastRetainedEventCheck = (source, baseline)
+            return .success(record)
+        } catch {
+            if lastRetainedEventCheck?.source.recordID == source.recordID { lastRetainedEventCheck = nil }
+            return .failure((error as? AppFailure) ?? AppFailure(code: .calendarUnavailable))
+        }
+    }
+
+    private func checkRetainedEvent(_ check: RetainedEventCheck) async throws -> EventRecord {
+        let record = try await calendars.lookupRetainedSource(check.source)
+        guard store.canSave else { throw AppFailure(code: .calendarUnavailable) }
+        let links = store.state.eventProjectLinks
+        let projectID = links[record.id].flatMap(UUID.init(uuidString:)) ?? links[record.pinKey].flatMap(UUID.init(uuidString:))
+        guard record.version == check.baseline.version, projectID == check.baseline.projectID,
+              store.state.pinnedEventKeys.contains(record.pinKey) == check.baseline.pinned else {
+            throw AppFailure(code: .eventConflict)
+        }
+        return record
+    }
+
     private func saveEvent(_ input: EventSaveInput, entry: NativeOperationRecord) async throws -> EventSaveResult {
         guard store.canSave else { throw AppFailure(code: .storageProtected) }
+        let checked: EventRecord?
+        if let check = retainedEventChecks[entry.context.id] { checked = try await checkRetainedEvent(check) }
+        else { checked = nil }
         let original: EventRecord?, draft: EventDraft?, patch: MetadataPatch
         switch input {
         case .calendarCreate(let value, let metadata): original = nil; draft = value; patch = metadata
         case .calendarEdit(let identity, let version, let value, let metadata):
-            guard let record = calendars.find(identity.id) else { throw AppFailure(code: .eventNotFound) }
+            guard let record = checked ?? calendars.find(identity.id) else { throw AppFailure(code: .eventNotFound) }
             guard record.version == version else { throw AppFailure(code: .eventConflict) }
             original = record; draft = value; patch = metadata
         case .metadataOnly(let identity, let metadata):
-            guard let record = calendars.find(identity.id) else { throw AppFailure(code: .eventNotFound) }
+            guard let record = checked ?? calendars.find(identity.id) else { throw AppFailure(code: .eventNotFound) }
             original = record; draft = nil; patch = metadata
         }
         if let draft {
@@ -791,7 +889,9 @@ struct NativeViewportStateFile: BoardPersistence {
             return EventSaveResult(savedEvent: saved, calendarWritten: true, metadataStatus: status, warning: warning,
                                    undo: entry.undoable ? descriptor(entry, kind: original == nil ? .create : .edit) : nil)
         }
-        let fresh = try await calendars.current(original!, checkVersion: false)
+        let fresh: EventRecord
+        if let checked { fresh = checked }
+        else { fresh = try await calendars.current(original!, checkVersion: false) }
         try store.commit(NativeBoardMutator.metadata(patch, on: store.state, old: original, saved: fresh))
         return EventSaveResult(savedEvent: fresh, calendarWritten: false, metadataStatus: .saved)
     }
@@ -834,11 +934,12 @@ struct NativeViewportStateFile: BoardPersistence {
         for entry in ledger.values where entry.beforeEvent == nil && entry.afterEvent?.id == original.id { entry.afterEvent = saved }
     }
     private func initializeServices() async {
-        guard store.canSave, !initialized || !budgetInitialized else { return }
+        guard terminationDrainDeadline == nil, store.canSave, !initialized || !budgetInitialized else { return }
         if let initialization { await initialization.value; return }
         let task = Task { @MainActor in
             do {
                 try await writeLane.run { [self] in
+                    guard terminationDrainDeadline == nil else { return }
                     if !initialized { _ = try panels.focus.reconcile(.launch) }
                     if !budgetInitialized {
                         budgetInitialized = panels.external.initializeBudget(marker: store.state.networkBudgetInitialized) {
@@ -850,7 +951,7 @@ struct NativeViewportStateFile: BoardPersistence {
                     panels.external.configure(ExternalConfiguration(board: store.state), refresh: false)
                     if budgetInitialized { _ = panels.external.refresh(.all) }
                 }
-                if !initialized {
+                if terminationDrainDeadline == nil, !initialized {
                     _ = try await panels.notifications.refreshPermission()
                     _ = try await panels.notifications.reconcile(.launch)
                     initialized = true
@@ -877,13 +978,14 @@ struct NativeViewportStateFile: BoardPersistence {
         lastRollover = (today, store.state.boardRevision)
     }
     func reconcile(_ event: PanelClockEvent) async {
-        guard !reconciling || event != .tick else { return }
+        guard terminationDrainDeadline == nil, !reconciling || event != .tick else { return }
         if event == .tick { reconciling = true }
         defer { if event == .tick { reconciling = false }; publishClock(); sweep() }
         guard store.canSave else { return }
         var completion: UUID?
         do {
             completion = try await writeLane.run { [self] in
+                guard terminationDrainDeadline == nil else { return nil }
                 reconcileNetworkClock()
                 let result = try panels.focus.reconcile(event)
                 try reconcileRollover()
@@ -894,6 +996,7 @@ struct NativeViewportStateFile: BoardPersistence {
                 }
                 return result.finishedSessionID
             }
+            guard terminationDrainDeadline == nil else { return }
             _ = try await panels.notifications.reconcile(event)
             await panels.notifications.observePermission(event)
             if let completion { await panels.notifications.submitFocusCompletion(completion) }
@@ -918,7 +1021,7 @@ struct NativeViewportStateFile: BoardPersistence {
         await refreshCalendarIfDue()
     }
     func refreshCalendarIfDue(force: Bool = false) async {
-        guard loaded, force || preferences.now.timeIntervalSince(lastCalendarRefresh) >= 120 else { return }
+        guard terminationDrainDeadline == nil, loaded, force || preferences.now.timeIntervalSince(lastCalendarRefresh) >= 120 else { return }
         lastCalendarRefresh = preferences.now
         let capture = await captureCalendarRefresh {
             await calendars.refresh(ranges: ranges, now: preferences.now, refreshSources: true)

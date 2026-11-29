@@ -1,6 +1,6 @@
 import AppKit
 
-/// Shared by the two T-028 panels. The kit still owns hit testing, AX and keyboard routing.
+/// Shared by the Clock and Focus panels. The UI kit handles hit testing, accessibility, and keyboard routing.
 @MainActor class ClockFocusCanvas: NativeCanvasView {
     var excludedPaintIDs: Set<String> = []
     var fonts: [String: NSFont] = [:]

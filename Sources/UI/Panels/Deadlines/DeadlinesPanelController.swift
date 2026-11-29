@@ -5,7 +5,7 @@ private enum DeadlineStepLayout {
     static let smallCardHeight: CGFloat = 76
 }
 
-@MainActor final class DeadlinesPanelController: PanelController {
+@MainActor final class DeadlinesPanelController: PanelController, RetainedDraftPanel {
     let panelID: PanelID = .deadlines
     var view: NSView { surface }
     let context: BoardScreenContext
@@ -253,15 +253,29 @@ private enum DeadlineStepLayout {
         }
         retainedMenu = menu; return menu.menu
     }
-    private func openEditor(item: Milestone?) {
+    func refreshRetainedDraftCapture() { _ = editor?.captureRetainedDraft() }
+    func showRetainedIssue(_ entry: RetainedDraftEntry, issue: RetainedDraftIssue) -> Bool {
+        editor?.showRetainedIssue(entry, issue: issue) == true
+    }
+    func restoreRetainedDraft(_ entry: RetainedDraftEntry, from anchor: NSView) -> Bool {
+        guard entry.kind == .deadline, editor?.canDismiss != false else { return false }
+        let item = context.presentation.retainedDraftModel?.retainedOriginalSnapshot.board.milestones.first { .local(.deadline, $0.id) == entry.identity }
+        guard entry.mode == .new || item != nil else { return false }
+        openEditor(item: item, retained: entry, anchor: anchor)
+        return editor != nil
+    }
+    private func openEditor(item: Milestone?, retained entry: RetainedDraftEntry? = nil, anchor: NSView? = nil) {
         guard editor?.canDismiss != false else { return }
-        closeEditor(); let id = item?.id ?? UUID()
-        let editor = ProjectDeadlineEditor(context: context, kind: .countdown, id: id, title: item?.title ?? "", day: item?.day, creating: item == nil) { [weak self] title, day, _ in
+        if entry == nil, let item, context.presentation.retainedDraftModel?.reviewKeptDraft(.local(.deadline, item.id)) == true { return }
+        closeEditor(); let id = item?.id ?? entry?.id ?? UUID()
+        let editor = ProjectDeadlineEditor(context: context, kind: .countdown, id: id, title: item?.title ?? "", day: item?.day,
+            colorHex: item?.colorHex, creating: item == nil, retained: entry) { [weak self] title, day, _ in
             guard let self, let day else { return nil }
             if item == nil { return self.save(.countdown(.create(CountdownInput(id: id, title: title, day: day))), feedback: "toast.countdown_added") }
             return self.save(.countdown(.update(id: id, patch: CountdownPatch(title: item?.title == title ? .unchanged : .set(title), day: item?.day == day ? .unchanged : .set(day)))), feedback: "toast.event_saving")
         }
         self.editor = editor; editor.onClose = { [weak self, weak editor] in if self?.editor === editor { self?.closeEditor() } }
+        if surface.isHiddenOrHasHiddenAncestor, let anchor { editor.show(relativeTo: anchor.bounds, of: anchor); return }
         let action = item.map { "deadline.countdown." + $0.id.uuidString.lowercased() }
         if let rect = content.items.first(where: { $0.id == action })?.rect { editor.show(relativeTo: rect, of: content) }
         else { editor.show(relativeTo: surface.items.first(where: { $0.id == "deadlines.add" })?.rect ?? surface.bounds, of: surface) }
