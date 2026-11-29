@@ -18,7 +18,7 @@ Connecting and syncing live calendar accounts and upgrading an existing board wi
 
 ## Build from source
 
-Use an Apple silicon Mac with macOS 14 or later, Xcode or Command Line Tools with Swift 6, and Python 3. Run these commands from this directory.
+Use an Apple silicon Mac with macOS 26.2 or later, Xcode 26.4.1 or later (Swift 6.3.1 or later), and Python 3. Run these commands from this directory.
 
 ```sh
 zsh scripts/check.sh

@@ -18,7 +18,7 @@ beta.6 이하에서는 업데이트 기능이 없어요. 1.0.0을 직접 설치�
 
 ## 소스에서 빌드하기
 
-macOS 14 이상을 사용하는 Apple Silicon Mac, Swift 6가 포함된 Xcode 또는 Command Line Tools, Python 3가 필요해요. 이 디렉터리에서 실행해 주세요.
+macOS 26.2 이상을 사용하는 Apple Silicon Mac, Xcode 26.4.1 이상(Swift 6.3.1 이상), Python 3가 필요해요. 이 디렉터리에서 실행해 주세요.
 
 ```sh
 zsh scripts/check.sh
