@@ -1,6 +1,6 @@
 import Foundation
 
-/// T-022 owns the implementation; T-029 and T-035 use that same instance/type.
+/// Runtime consumers share the same lifecycle instance and implementation.
 /// start/stop are idempotent. System mode registers in RunLoop.common, including midnight,
 /// wake and zone reconciliation; manual mode never installs a real clock timer.
 /// stop removes runtime timers/observers only. It must not cancel admitted writes/Undo.

@@ -19,6 +19,7 @@ TEST_MARKERS = (b'--fixture', b'--scratch-root', b'--scenario', b'testControl', 
 SPARKLE_MANIFEST_SHA256 = 'd66c838f412e29e252f92d02c09bd670047892b2af3ca01c524ce1be0c74921e'
 SPARKLE_VENDOR = Path(__file__).resolve().parents[1] / 'Vendor/Sparkle'
 SPARKLE_LICENSE_SHA256 = '389a4e4e9a32f059775b13a06e25a591445ba229d2838d26dd3e7c0c45127cfe'
+SOURCE_PLIST = Path(__file__).resolve().parents[1] / 'Resources/Info.plist'
 # These are the only files modified when re-signing the official framework.
 SIGNED_MEMBERS = {
     'Versions/B/Sparkle', 'Versions/B/Autoupdate',
@@ -63,7 +64,7 @@ def verify_sparkle_code(framework):
         subprocess.run(['codesign', '--verify', '--strict', str((framework / relative).resolve())], check=True)
 
 
-def inspect_bundle(app):
+def inspect_bundle(app, *, source_plist=SOURCE_PLIST):
     require(not app.is_symlink(), 'Symlink application refused')
     expected = {'Contents/Info.plist', 'Contents/MacOS/HannunCalendar',
                 'Contents/_CodeSignature/CodeResources', 'Contents/Resources/LICENSE'}
@@ -88,7 +89,11 @@ def inspect_bundle(app):
             found.add(relative)
     require(found == expected, 'Native bundle inventory differs: missing=' + str(sorted(expected - found))
             + ', unexpected=' + str(sorted(found - expected)))
-    validate_plist(plistlib.loads((app / 'Contents/Info.plist').read_bytes()))
+    info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+    validate_plist(info)
+    expected_info = plistlib.loads(regular(source_plist).read_bytes())
+    for key in ('CFBundleShortVersionString', 'CFBundleVersion'):
+        require(info[key] == expected_info.get(key), f'{key} differs from source Info.plist')
     resource_dir = app / 'Contents/Resources'
     validate_strings(read_json(resource_dir / 'Strings.json'))
     validate_cities(read_json(resource_dir / 'Cities.json'))
@@ -141,9 +146,9 @@ def verify_runpaths(load_commands):
             'Unexpected executable runpath')
 
 
-def verify(app):
+def verify(app, *, source_plist=SOURCE_PLIST):
     app = Path(os.path.abspath(app))
-    binary = inspect_bundle(app)
+    binary = inspect_bundle(app, source_plist=source_plist)
     subprocess.run(['codesign', '--verify', '--strict', str(app)], check=True)
     verify_sparkle_code(app / 'Contents/Frameworks/Sparkle.framework')
     entitlements = subprocess.run(['codesign', '-d', '--entitlements', ':-', str(app)],

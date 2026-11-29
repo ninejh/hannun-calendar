@@ -97,10 +97,16 @@ import AppKit
     var colorWasChanged: Bool { colorWasTouched }
     private var statusMenu: NativeMenu?
     private var disposed = false
+    private var retainedSession: RetainedEditingSession?
+    private var readOnlyRetained: RetainedDraftEntry?
+    private var copiedRetained = false
+    private let deadlineColor: String?
     var draftKey: DraftKey { kind == .project ? .project(id) : .countdown(id) }
-    init(context: BoardScreenContext, kind: Kind, id: UUID, title: String, day: DateOnly?, status: ProjectStatus = .active, colorHex: String? = nil, creating: Bool,
+    init(context: BoardScreenContext, kind: Kind, id: UUID, title: String, day: DateOnly?, status: ProjectStatus = .active,
+         colorHex: String? = nil, creating: Bool, retained entry: RetainedDraftEntry? = nil,
          commit: @escaping @MainActor (String, DateOnly?, ProjectStatus) -> OperationHandle?) {
         self.context = context; self.kind = kind; self.id = id; self.creating = creating; self.commit = commit
+        deadlineColor = kind == .countdown ? colorHex : nil
         let initialColor = colorHex ?? ProjectPalette.next(among: context.presentation.state.snapshot.board.projects)
         initialColorHex = initialColor; selectedColorHex = initialColor
         self.status = status; targetEnabled = day != nil || kind == .countdown
@@ -123,6 +129,28 @@ import AppKit
             hexField.delegate = self; hexField.target = self; hexField.action = #selector(submitAction)
             surface.addSubview(hexField)
         }
+        let opening: RetainedDraftFields = kind == .project
+            ? .project(.init(title: title, targetDay: day, targetEnabled: targetEnabled, status: status, colorHex: initialColor))
+            : .deadline(.init(title: title, day: initialDay, colorHex: deadlineColor))
+        let target: RetainedDraftTarget = creating ? .new(.init(day: day)) : .local(id: id)
+        if let entry { context.presentation.retainedDraftModel?.restoreRetainedForm(entry, for: draftKey) }
+        retainedSession = entry.flatMap { _ in context.presentation.retainedDraftModel?.retainedForm(draftKey) }
+            ?? RetainedEditingSession(id: id, target: target, fields: opening)
+        if let entry {
+            switch entry.fields {
+            case .project(let form):
+                titleField.stringValue = form.title; targetEnabled = form.targetEnabled
+                datePicker.day = form.targetDay ?? initialDay; self.status = form.status
+                hexField.stringValue = form.colorHex.hasPrefix("#") || form.colorHex.utf8.count != 6 ? form.colorHex : "#" + form.colorHex
+                if let color = parsedHex { selectedColorHex = color }
+                colorWasTouched = form.colorHex != initialColor
+            case .deadline(let form):
+                titleField.stringValue = form.title; datePicker.day = form.day
+            default: break
+            }
+        }
+        _ = titleField.retainedText; _ = hexField.retainedText
+        if let retainedSession { context.presentation.retainedDraftModel?.keepRetainedForm(retainedSession, for: draftKey) }
         surface.onAction = { [weak self] action in self?.act(action) }
         if kind == .project {
             datePicker.onTab = { [weak self] forward in
@@ -213,7 +241,8 @@ import AppKit
         let width = min(max(NativeSize.popoverWidth, naturalWidth + inset * 2 + NativeSpace.lg), max(NativeSize.popoverWidth, availableWidth))
         titleField.setAccessibilityLabel(context.text(kind == .project ? "projects.field_name" : "deadlines.field_title"))
         datePicker.setAccessibilityLabel(context.text(kind == .project ? "projects.field_target" : "deadlines.field_date"))
-        titleField.isEnabled = !pending; datePicker.isEnabled = !pending
+        titleField.isEnabled = !pending; datePicker.isEnabled = !pending && readOnlyRetained == nil
+        titleField.isEditable = readOnlyRetained == nil; hexField.isEditable = readOnlyRetained == nil
         hexField.isEnabled = !pending; hexField.setAccessibilityLabel(context.text("projects.color_hex"))
         datePicker.isHidden = !targetEnabled
         let bodyWidth = max(1, width - inset * 2)
@@ -256,10 +285,26 @@ import AppKit
             let message = context.text(key), height = wrapped(message)
             items.append(NativeRenderItem(id: "management.error", rect: CGRect(x: inset, y: y, width: bodyWidth, height: height), label: message, kind: .text, color: .danger)); y += height
         }
+        let restored = retainedSession?.restored != nil
+        if restored {
+            items.append(NativeRenderItem(id: "management.discardKept", rect: CGRect(x: inset, y: y, width: bodyWidth, height: line),
+                label: context.text("retained.discard"), kind: .button, enabled: !pending))
+            y += line
+        }
+        if readOnlyRetained != nil {
+            items.append(NativeRenderItem(id: "management.copyKept", rect: CGRect(x: inset, y: y, width: bodyWidth / 2, height: line),
+                label: context.text("retained.copy"), kind: .button))
+            if copiedRetained {
+                items.append(NativeRenderItem(id: "management.copiedKept", rect: CGRect(x: inset + bodyWidth / 2, y: y, width: bodyWidth / 2, height: line),
+                    label: context.text("retained.copied"), kind: .text))
+            }
+            y += line
+        }
         let buttonY = y + NativeSpace.sm
-        items.append(NativeRenderItem(id: "management.cancel", rect: CGRect(x: inset, y: buttonY, width: line * 3, height: line), label: context.text("event.cancel"), kind: .button, enabled: !pending))
+        items.append(NativeRenderItem(id: "management.cancel", rect: CGRect(x: inset, y: buttonY, width: line * 3, height: line),
+            label: context.text(restored ? "retained.close" : "event.cancel"), kind: .button, enabled: !pending))
         let key = pending ? "loading.label" : failure != nil ? "error.retry_action" : creating ? (kind == .project ? "projects.submit_add" : "deadlines.submit_add") : "event.save_changes"
-        items.append(NativeRenderItem(id: "management.submit", rect: CGRect(x: width / 2, y: buttonY, width: width / 2 - inset, height: line), label: context.text(key), kind: .button, enabled: !pending && (kind != .project || (parsedHex != nil && (hexField.currentEditor() as? NSTextView)?.hasMarkedText() != true)), fill: .fill, color: .toastText))
+        items.append(NativeRenderItem(id: "management.submit", rect: CGRect(x: width / 2, y: buttonY, width: width / 2 - inset, height: line), label: context.text(key), kind: .button, enabled: !pending && readOnlyRetained == nil && (kind != .project || (parsedHex != nil && (hexField.currentEditor() as? NSTextView)?.hasMarkedText() != true)), fill: .fill, color: .toastText))
         let contentHeight = buttonY + line + inset
         surface.frame = CGRect(x: 0, y: 0, width: width, height: contentHeight)
         scroll.frame.size = CGSize(width: min(width, availableWidth), height: min(contentHeight, max(1, availableFrame.height - NativeSpace.lg * 2)))
@@ -269,18 +314,30 @@ import AppKit
     }
     private func act(_ action: String) {
         guard !pending, (surface.window?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return }
+        if readOnlyRetained != nil, !["management.cancel", "management.discardKept", "management.copyKept"].contains(action) { return }
         if action.hasPrefix("management.color."), let index = Int(action.split(separator: ".").last ?? ""), ProjectPalette.colors.indices.contains(index) {
             selectedColorHex = ProjectPalette.colors[index]; colorWasTouched = true
-            hexField.stringValue = "#" + selectedColorHex; render(); return
+            hexField.stringValue = "#" + selectedColorHex; _ = captureRetainedDraft(); render(); return
         }
         switch action {
         case "management.cancel": _ = cancel()
+        case "management.discardKept":
+            if let reference = retainedSession?.restored {
+                let model = context.presentation.retainedDraftModel
+                finishClose()
+                model?.onRequestDiscardRetainedDraft?(reference)
+            }
+        case "management.copyKept":
+            if let readOnlyRetained, RetainedDraftStatusView.writePlainText(RetainedDraftStatusView.plainText(readOnlyRetained, context: context)) {
+                copiedRetained = true; render()
+            }
         case "management.submit": submit()
-        case "management.date.toggle" where kind == .project: targetEnabled.toggle(); render()
+        case "management.date.toggle" where kind == .project: targetEnabled.toggle(); _ = captureRetainedDraft(); render()
         case "management.status":
             statusMenu?.dispose()
             let menu = NativeMenu(items: ProjectStatus.allCases.map { NativeMenuEntry(id: $0.rawValue, title: context.text(ManagementCopy.status($0)), checked: $0 == status) }) { [weak self] raw in
-                guard let self, !self.pending, let value = ProjectStatus(rawValue: raw) else { return }; self.status = value; self.render()
+                guard let self, !self.pending, let value = ProjectStatus(rawValue: raw) else { return }
+                self.status = value; _ = self.captureRetainedDraft(); self.render()
             }
             statusMenu = menu
             if let item = surface.items.first(where: { $0.id == action }), surface.window != nil { menu.menu.popUp(positioning: nil, at: CGPoint(x: item.rect.minX, y: item.rect.maxY), in: surface) }
@@ -288,7 +345,27 @@ import AppKit
         }
     }
     @objc private func submitAction() { submit() }
-    @objc private func dateChanged() { validationKey = nil; render() }
+    @objc private func dateChanged() { validationKey = nil; _ = captureRetainedDraft(); render() }
+    func showRetainedIssue(_ entry: RetainedDraftEntry, issue: RetainedDraftIssue) -> Bool {
+        guard retainedSession?.restored == entry.reference else { return false }
+        readOnlyRetained = entry; copiedRetained = false; validationKey = "retained.issue." + issue.rawValue
+        render()
+        return true
+    }
+    func captureRetainedDraft() -> RetainedDraftEntry? {
+        guard let session = retainedSession else { return nil }
+        if kind == .project {
+            let raw = hexField.retainedText
+            let opening = "#" + initialColorHex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+            let day = datePicker.day
+            session.fields = .project(.init(title: titleField.retainedText,
+                targetDay: targetEnabled || day != initialDay ? day : nil, targetEnabled: targetEnabled, status: status,
+                colorHex: raw == opening ? initialColorHex : raw))
+        } else {
+            session.fields = .deadline(.init(title: titleField.retainedText, day: datePicker.day ?? initialDay, colorHex: deadlineColor))
+        }
+        return session.captured
+    }
     private var parsedHex: String? {
         let raw = hexField.stringValue
         let digits = raw.hasPrefix("#") ? String(raw.dropFirst()) : raw
@@ -313,6 +390,7 @@ import AppKit
         return true
     }
     func controlTextDidChange(_ obj: Notification) {
+        _ = captureRetainedDraft()
         if obj.object as? NSTextField === hexField {
             colorWasTouched = true
             if (hexField.currentEditor() as? NSTextView)?.hasMarkedText() != true, let hex = parsedHex { selectedColorHex = hex }
@@ -324,10 +402,14 @@ import AppKit
         render()
     }
     func submit() {
-        guard !pending, !disposed else { return }
+        guard !pending, !disposed, readOnlyRetained == nil else { return }
         guard (titleField.currentEditor() as? NSTextView)?.hasMarkedText() != true,
               (datePicker.currentEditor() as? NSTextView)?.hasMarkedText() != true,
               (hexField.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+        _ = captureRetainedDraft()
+        let model = context.presentation.retainedDraftModel
+        let retained = retainedSession
+        guard model?.canSaveRetained(retained) != false else { return }
         if kind == .project {
             guard let hex = parsedHex else { render(); return }
             selectedColorHex = hex
@@ -341,10 +423,40 @@ import AppKit
         let day = targetEnabled ? datePicker.day : nil
         guard kind != .countdown || day != nil else { validationKey = "error.invalid_date"; render(); return }
         if failure?.committed == .unknown, let operation { context.presentation.send(.reconcile(operation)); return }
+        if let retained, retained.needsCreateMark, let model {
+            let command: BoardCommand
+            let feedback: PresentationFeedback
+            if kind == .project {
+                command = .edit(.project(.create(ProjectInput(id: id, title: title, status: status, targetDay: day,
+                                                              colorHex: selectedColorHex))), undoable: true)
+                feedback = PresentationFeedback(messageKey: "toast.project_added")
+            } else if let day {
+                command = .edit(.countdown(.create(CountdownInput(id: id, title: title, day: day))), undoable: true)
+                feedback = PresentationFeedback(messageKey: "toast.countdown_added")
+            } else { return }
+            pending = true; failure = nil; render()
+            Task { [weak self] in
+                let result = await model.admitRetainedCreate(retained, command: command, feedback: feedback) {
+                    guard let self, !self.disposed, self.pending else { return false }
+                    return self.retainedSession === retained
+                }
+                guard let self, !self.disposed else { return }
+                switch result {
+                case .success(let handle): self.observeSave(handle, retained: retained, model: model)
+                case .failure(let failure): self.pending = false; self.failure = failure; self.render()
+                }
+            }
+            return
+        }
         guard let handle = commit?(title, day, status) else { failure = context.presentation.state.lastError; render(); return }
+        retained?.begin(handle)
+        observeSave(handle, retained: retained, model: model)
+    }
+    private func observeSave(_ handle: OperationHandle, retained: RetainedEditingSession?, model: BoardViewModel?) {
         operation = handle.id; pending = true; failure = nil; validationKey = nil; render()
         Task { [weak self] in
             let receipt = await handle.settled.value
+            model?.finishRetainedSave(retained, operation: handle.id, receipt: receipt)
             guard let self, !self.disposed else { return }
             self.pending = false
             switch receipt {
@@ -372,7 +484,7 @@ import AppKit
         guard !pending, (titleField.currentEditor() as? NSTextView)?.hasMarkedText() != true,
               (datePicker.currentEditor() as? NSTextView)?.hasMarkedText() != true,
               (hexField.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return false }
-        context.presentation.clearDraft(draftKey)
+        if retainedSession?.restored == nil { context.presentation.clearDraft(draftKey) }
         finishClose()
         return true
     }

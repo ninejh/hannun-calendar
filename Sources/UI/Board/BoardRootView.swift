@@ -1,5 +1,14 @@
 import AppKit
 
+@MainActor private final class BoardViewport: OverflowScrollView {
+    override func scrollWheel(with event: NSEvent) {
+        guard let documentView,
+              documentView.frame.width > contentView.bounds.width ||
+              documentView.frame.height > contentView.bounds.height else { return }
+        super.scrollWheel(with: event)
+    }
+}
+
 /// Warning/error feedback needs its full text, including a second operation's error.
 @MainActor private final class BoardFeedbackView: NativeCanvasView {
     static func wraps(_ item: NativeRenderItem) -> Bool { item.id == "board.error" || item.id == "board.toast" }
@@ -22,10 +31,34 @@ import AppKit
     let context: BoardScreenContext
     let editorHost: BoardEditorHost
     private let routingProxy: WeakBoardRoutingProxy
-    private let viewport = OverflowScrollView()
+    private let viewport = BoardViewport()
     private var observedViewportBounds: CGRect?
     private let parking = NSView()
     private let feedback: NativeCanvasView
+    private let retainedViewport = OverflowScrollView()
+    private lazy var retainedStatus = RetainedDraftStatusView(context: context)
+    private var isLayingOutBoard = false
+    private var retainedDiagnostics: Set<RetainedDraftDiagnostic> = []
+    private var retainedProtection = false
+    private var retainedAcknowledgment: RetainedDraftAcknowledgment?
+    private var visibleAcknowledgments: [RetainedDraftAcknowledgment] = []
+    private var retainedSelection: UUID?
+    private var temporaryRetainedNotes: NSView?
+    var onRetainedDraftsFirstVisible: (@MainActor (RetainedDraftAcknowledgment) -> Void)? {
+        didSet { reportRetainedDraftsFirstVisible() }
+    }
+    var lookupRetainedEventSource: (@MainActor (RetainedEventSource, RetainedEventBaseline) async -> Result<EventRecord, AppFailure>)? {
+        get { context.presentation.retainedDraftModel?.lookupRetainedEventSource }
+        set { context.presentation.retainedDraftModel?.lookupRetainedEventSource = newValue }
+    }
+    var markRetainedCreateSubmitted: (@MainActor (RetainedDraftReference, UUID) async -> RetainedDraftWriteResult)? {
+        get { context.presentation.retainedDraftModel?.markRetainedCreateSubmitted }
+        set { context.presentation.retainedDraftModel?.markRetainedCreateSubmitted = newValue }
+    }
+    var recordRetainedCreateOutcome: (@MainActor (RetainedDraftReference, UUID, RetainedDraftSubmission) async -> RetainedDraftWriteResult)? {
+        get { context.presentation.retainedDraftModel?.recordRetainedCreateOutcome }
+        set { context.presentation.retainedDraftModel?.recordRetainedCreateOutcome = newValue }
+    }
     private var feedbackBaseItems: [NativeRenderItem] = []
     private let lifetime = ScreenLifetime()
     private let panelFactories: [PanelID: PanelFactory]
@@ -36,6 +69,7 @@ import AppKit
     private var activeOverlay: (any OverlayController)?
     private var activeRoute: BoardRoute?
     private var overlayState: OverlayRoute?
+    private var pendingReveal: UUID?
     private var lastLayout: BoardLayout?
     private var lastViewport: CGSize?
     private var lastLanguage: BoardLanguage?
@@ -46,7 +80,6 @@ import AppKit
     private var gridExitViews: [GridHandleExitView] = []
     private var gridEditingBorders: [GridItemID: CAShapeLayer] = [:]
     private let gridGhost = GridGhostView(frame: .zero)
-    private var ghostSettleGeneration: UUID?
     private let gridDots = GridDotsView(frame: .zero)
     private struct GridInteraction {
         var item: GridItemID; var resizing: Bool; var original: GridRect; var candidate: GridRect
@@ -119,6 +152,40 @@ import AppKit
         viewport.allowsBothAxes = true; viewport.drawsBackground = false; viewport.verticalScrollElasticity = .none; viewport.horizontalScrollElasticity = .none; viewport.hasHorizontalScroller = true; viewport.hasVerticalScroller = true; viewport.autohidesScrollers = true; viewport.scrollerStyle = .overlay
         viewport.documentView = workspace; addSubview(viewport); gridDots.isHidden = true; workspace.addSubview(gridDots); workspace.addSubview(calendarView)
         parking.isHidden = true; workspace.addSubview(parking)
+        retainedViewport.documentView = retainedStatus
+        retainedViewport.drawsBackground = false; retainedViewport.isHidden = true
+        addSubview(retainedViewport)
+        inputObservations.append(NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification,
+            object: retainedViewport.contentView, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reportRetainedDraftsFirstVisible() }
+        })
+        retainedStatus.onContentChange = { [weak self] in self?.relayoutRetainedDrafts() }
+        retainedStatus.onFallbackFocus = { [weak self] in
+            guard let self else { return }
+            self.window?.makeFirstResponder(self.calendarView)
+            self.context.focus.focus(FocusID("action.chooseMonth"))
+        }
+        retainedStatus.onResume = { [weak self] reference in self?.resumeRetainedDraft(reference) }
+        retainedStatus.onClose = { [weak self] in self?.retainedSelection = nil }
+        retainedStatus.onChooseDestination = { [weak self] entry in self?.openRetainedDraft(entry, original: nil) }
+        retainedStatus.onDiscard = { [weak self] reference in
+            guard let self, self.composingEditor == nil else { return }
+            self.dismissOverlay(restoreFocus: false)
+            self.context.presentation.retainedDraftModel?.settleKeptDraft(reference, resolution: .discarded)
+        }
+        if let model = presentation.retainedDraftModel {
+            model.onReviewRetainedDraft = { [weak self] entry, issue in
+                guard let self else { return }
+                if let issue { self.reviewRetainedIssue(entry, issue: issue) }
+                else { self.resumeRetainedDraft(entry.reference) }
+            }
+            model.onRequestDiscardRetainedDraft = { [weak self] reference in
+                guard let self, self.composingEditor == nil else { return }
+                self.dismissOverlay(restoreFocus: false)
+                self.retainedStatus.confirmDiscard(reference)
+            }
+            model.onKeptDraftsChanged = { [weak self] in self?.updateRetainedDrafts() }
+        }
         for slot in SlotID.allCases {
             let host = BoardSlotHostView(slot: slot, focus: focus); slotHosts[slot] = host; workspace.addSubview(host)
         }
@@ -209,9 +276,14 @@ import AppKit
     private var boardIsVisible: Bool { !lifetime.isDisposed && window?.isVisible == true && !isHiddenOrHasHiddenAncestor }
     private func syncBoardVisibility() {
         guard boardIsVisible else { suspendHiddenBoard(); return }
+        updateRetainedDrafts()
         if editingGrid { startOutsideMouseMonitor(); updateGridEditingBorders() }
     }
     private func suspendHiddenBoard() {
+        pendingReveal = nil
+        retainedSelection = nil
+        retainedViewport.isHidden = true
+        needsLayout = true
         stopOutsideMouseMonitor(); clearGridEditingBorders(); clearGridExitViews()
         for handle in gridHandles { if let layer = handle.layer { NativeMotion.stop(layer) } }
         workspace.cancelSplit(); workspace.cancelBackgroundContact(); cancelSurfaceHold(); consumeSurfaceMouseUp = false
@@ -219,7 +291,13 @@ import AppKit
     }
     override func layout() {
         super.layout(); guard !lifetime.isDisposed else { return }
-        viewport.frame = bounds
+        isLayingOutBoard = true
+        defer { isLayingOutBoard = false }
+        let retainedHeight = layoutRetainedDrafts()
+        var gridFrame = bounds
+        gridFrame.origin.y += retainedHeight
+        gridFrame.size.height -= retainedHeight
+        if viewport.frame != gridFrame { viewport.frame = gridFrame }
         observedViewportBounds = viewport.contentView.bounds
         applyLayout(); layoutFeedback()
         activeOverlay?.view.frame = bounds
@@ -244,6 +322,10 @@ import AppKit
         if !change.domains.isDisjoint(with: [.board, .environment, .view]) {
             let state = InteractionState(context.presentation.state)
             if lastInteractionState != state { workspace.cancelBackgroundContact(); cancelDirectMove() }
+            if let previous = lastInteractionState,
+               previous.month != state.month || previous.selectedDay != state.selectedDay || previous.mode != state.mode {
+                pendingReveal = nil
+            }
             if let contact = surfaceContact, contact.state != state { cancelSurfaceHold() }
             lastInteractionState = state
         }
@@ -255,10 +337,11 @@ import AppKit
         }
         if change.domains.contains(.view) { syncOverlay() }
         if !change.domains.isDisjoint(with: [.toast, .error, .environment, .board]) { updateFeedback() }
+        if !change.domains.isDisjoint(with: [.environment, .board]) { updateRetainedDrafts() }
         if change.domains.contains(.board) { updateGridTool() }
     }
     private func applyLayout(rollbackSlots: Bool = false) {
-        let viewportSize = bounds.size
+        let viewportSize = gridViewportSize
         if let lastViewport, lastViewport != viewportSize { workspace.cancelBackgroundContact(); cancelSurfaceHold(); cancelDirectMove() }
         if let interaction = gridInteraction, interaction.viewport != viewportSize { cancelGridInteraction() }
         if let drag, drag.viewport != LayoutViewport(width: viewportSize.width, height: viewportSize.height) {
@@ -271,7 +354,6 @@ import AppKit
         workspace.reduceMotion = state.snapshot.environment.reduceMotion
         if workspace.reduceMotion {
             clearGridExitViews(); for handle in gridHandles { if let layer = handle.layer { NativeMotion.stop(layer) } }
-            if ghostSettleGeneration != nil { ghostSettleGeneration = nil; gridGhost.layer?.removeAnimation(forKey: "grid.settle"); gridGhost.isHidden = true }
         }
         if !structural { updateGridEditingBorders() }
         calendarView.showsEditingBorder = editingGrid
@@ -312,9 +394,9 @@ import AppKit
         geometry = next
         workspace.frame = CGRect(origin: .zero, size: geometry.contentSize)
         viewport.updateFade()
-        calendarView.boardViewportWidth = bounds.width; calendarView.frame = geometry.calendar; calendarView.needsLayout = true
+        calendarView.boardViewportWidth = viewportSize.width; calendarView.frame = geometry.calendar; calendarView.needsLayout = true
         let visiblePanels = Set(geometry.slots.keys.compactMap { current.slots[$0.rawValue] })
-        for (panel, controller) in controllers where !visiblePanels.contains(panel) {
+        for (panel, controller) in controllers where !visiblePanels.contains(panel) && controller.view !== temporaryRetainedNotes {
             controller.setPlacement(PanelPlacement(slot: nil, shape: .rail, heightStep: .regular, railWidthStep: geometry.effectiveSteps.column, frame: .zero, headerRect: .zero, contentRect: .zero)); controller.view.isHidden = true
             if let layer = controller.view.layer { NativeMotion.stop(layer) }
             if !editorHost.textView.hasMarkedText(), controller.view.superview !== parking { controller.view.removeFromSuperview(); parking.addSubview(controller.view) }
@@ -328,8 +410,9 @@ import AppKit
             let shape: PanelShape = frame.width >= 600 ? .wide : .rail
             let step: PanelSizeStep = frame.height < 160 ? .tiny : frame.height < 240 ? .small : frame.height < 360 ? .regular : .large
             let widthStep: PanelSizeStep = frame.width < 350 ? .tiny : frame.width < 450 ? .small : frame.width < 600 ? .regular : .large
-            let regions = NativePanelStepMetrics(panel: panel, shape: shape, step: step).regions(in: CGRect(origin: .zero, size: frame.size))
-            let exclusions = editingGrid ? [CGRect(x: frame.width - 32, y: frame.height - 32, width: 28, height: 28)] : []
+            let panelBounds = CGRect(origin: .zero, size: frame.size)
+            let regions = NativePanelStepMetrics(panel: panel, shape: shape, step: step).regions(in: panelBounds)
+            let exclusions = editingGrid ? [BoardLayoutMetrics.gridHandleFrame(in: panelBounds, resizing: true)] : []
             controller.setPlacement(PanelPlacement(slot: slot, shape: shape, heightStep: step, railWidthStep: widthStep, frame: frame, headerRect: regions.headerRect, contentRect: regions.contentRect, editExclusions: exclusions))
             configureSurfaceHolds(in: controller.view)
             host.needsLayout = true
@@ -353,6 +436,7 @@ import AppKit
     }
     private func toggleGridEditing() {
         guard composingEditor == nil else { return }
+        pendingReveal = nil
         cancelSurfaceHold()
         if editingGrid { for menu in menus.values { menu.dispose() }; menus.removeAll() }
         cancelDirectMove(); cancelGridInteraction(); gridTool?.close(); gridTool = nil
@@ -577,7 +661,7 @@ import AppKit
             for resizing in [false, true] {
                 let handle = unused.first(where: { $0.item == item && $0.resizing == resizing }) ?? GridHandleView(item: item, resizing: resizing)
                 unused.removeAll { $0 === handle }; nextHandles.append(handle); handle.theme = theme
-                handle.frame = resizing ? CGRect(x: frame.maxX - 32, y: frame.maxY - 32, width: 28, height: 28) : CGRect(x: frame.minX + 4, y: frame.minY + 4, width: 28, height: 28)
+                handle.frame = BoardLayoutMetrics.gridHandleFrame(in: frame, resizing: resizing)
                 handle.setAccessibilityLabel(name + ", " + context.text(resizing ? "grid.resize" : "grid.move"))
                 handle.setAccessibilityHelp(context.text("grid.help"))
                 handle.setAccessibilityValue(context.text("grid.position", values: ["column": String(rect.column + 1), "row": String(rect.row + 1), "width": String(rect.width), "height": String(rect.height)]))
@@ -606,7 +690,7 @@ import AppKit
         if focusHandle, let id = handle.identifier?.rawValue { context.focus.focus(FocusID(id), keyboard: window?.firstResponder === handle) }
         let layout = context.presentation.state.snapshot.board.layout
         guard let rect = layout.placements[handle.item] else { return }
-        gridInteraction = GridInteraction(item: handle.item, resizing: handle.resizing, original: rect, candidate: rect, start: point, layout: layout, viewport: bounds.size)
+        gridInteraction = GridInteraction(item: handle.item, resizing: handle.resizing, original: rect, candidate: rect, start: point, layout: layout, viewport: gridViewportSize)
     }
     // Pointer, keyboard, and popover commands must all enforce the same viewport policy.
     func gridCandidateRejection(item: GridItemID, original: GridRect, candidate: GridRect, layout: BoardLayout) -> String? {
@@ -615,14 +699,15 @@ import AppKit
             try GridResolver.validate(item, rect: candidate, in: layout)
             if hasNormalGridViewport {
                 var proposed = layout; proposed.placements[item] = candidate
-                let projected = BoardLayoutGeometry.make(viewport: bounds.size, layout: proposed)
+                let viewportSize = gridViewportSize
+                let projected = BoardLayoutGeometry.make(viewport: viewportSize, layout: proposed)
                 let exceeds: Bool
-                if geometry.contentSize.height > bounds.height + 0.01 {
+                if geometry.contentSize.height > viewportSize.height + 0.01 {
                     let originalBottom = geometry.frame(for: original).maxY
-                    exceeds = originalBottom > bounds.height + 0.01
+                    exceeds = originalBottom > viewportSize.height + 0.01
                         ? candidate.row + candidate.height > original.row + original.height
-                        : projected.frame(for: candidate).maxY > bounds.height + 0.01
-                } else { exceeds = projected.contentSize.height > bounds.height + 0.01 }
+                        : projected.frame(for: candidate).maxY > viewportSize.height + 0.01
+                } else { exceeds = projected.contentSize.height > viewportSize.height + 0.01 }
                 reason = exceeds ? context.text("grid.bounds") : nil
             } else { reason = nil }
         }
@@ -646,7 +731,7 @@ import AppKit
             } else { candidateFrame = originFrame.offsetBy(dx: pointerDelta.x, dy: pointerDelta.y) }
         }
         if let handle = gridHandles.first(where: { $0.item == interaction.item && $0.resizing == interaction.resizing }) {
-            handle.frame = interaction.resizing ? CGRect(x: candidateFrame.maxX - 32, y: candidateFrame.maxY - 32, width: 28, height: 28) : CGRect(x: candidateFrame.minX + 4, y: candidateFrame.minY + 4, width: 28, height: 28)
+            handle.frame = BoardLayoutMetrics.gridHandleFrame(in: candidateFrame, resizing: interaction.resizing)
             let value = context.text("grid.position", values: ["column": String(rect.column + 1), "row": String(rect.row + 1), "width": String(rect.width), "height": String(rect.height)])
             handle.setAccessibilityValue(value + (reason.map { " · " + $0 } ?? ""))
             if changed { NSAccessibility.post(element: handle, notification: .valueChanged) }
@@ -659,8 +744,9 @@ import AppKit
         gridGhost.label = context.text("grid.invalid"); gridGhost.theme = NativeTheme(appearance: context.presentation.state.snapshot.environment.resolvedAppearance)
         gridGhost.isHidden = false; workspace.addSubview(gridGhost, positioned: .above, relativeTo: nil)
     }
+    private var gridViewportSize: CGSize { viewport.bounds.size }
     private var hasNormalGridViewport: Bool {
-        bounds.width >= CGFloat(2 * GridGeometryProfile.padding - GridGeometryProfile.gap + Double(GridGeometryProfile.columns) * 52) && bounds.height >= 600
+        gridViewportSize.width >= CGFloat(2 * GridGeometryProfile.padding - GridGeometryProfile.gap + Double(GridGeometryProfile.columns) * 52) && gridViewportSize.height >= 600
     }
     private func moveGrid(point: CGPoint) {
         guard var interaction = gridInteraction else { return }
@@ -703,39 +789,17 @@ import AppKit
         if !interaction.active { cancelGridInteraction(); if let handle { showGridMenu(handle) }; return }
         moveGrid(point: point)
         guard let final = gridInteraction else { return }
-        let previewFrame = gridGhost.frame
         cancelGridInteraction()
         if final.valid && final.candidate != final.original {
             context.presentation.send(.edit(.layout(.place(item: final.item, rect: final.candidate)), undoable: true))
         }
-        if final.valid && context.presentation.state.snapshot.board.layout.placements[final.item] == final.candidate {
-            settleGridGhost(from: previewFrame, to: geometry.frame(for: final.candidate))
-        }
-    }
-    private func settleGridGhost(from: CGRect, to: CGRect) {
-        guard boardIsVisible, !workspace.reduceMotion, from != to, let layer = gridGhost.layer else { return }
-        gridGhost.frame = from; gridGhost.isHidden = false
-        let startPosition = layer.position, startBounds = layer.bounds
-        gridGhost.frame = to
-        let position = CABasicAnimation(keyPath: "position"); position.fromValue = NSValue(point: startPosition); position.toValue = NSValue(point: layer.position)
-        let bounds = CABasicAnimation(keyPath: "bounds"); bounds.fromValue = NSValue(rect: startBounds); bounds.toValue = NSValue(rect: layer.bounds)
-        let animation = CAAnimationGroup(); animation.animations = [position, bounds]; animation.duration = MotionDuration.fast
-        animation.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
-        let generation = UUID(); ghostSettleGeneration = generation; layer.add(animation, forKey: "grid.settle")
-        DispatchQueue.main.asyncAfter(deadline: .now() + MotionDuration.fast) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.ghostSettleGeneration == generation else { return }
-                self.ghostSettleGeneration = nil; self.gridGhost.layer?.removeAnimation(forKey: "grid.settle"); self.gridGhost.isHidden = true
-            }
-        }
     }
     private func cancelGridInteraction() {
-        ghostSettleGeneration = nil; gridGhost.layer?.removeAnimation(forKey: "grid.settle")
         if let interaction = gridInteraction,
            let handle = gridHandles.first(where: { $0.item == interaction.item && $0.resizing == interaction.resizing }),
            let rect = context.presentation.state.snapshot.board.layout.placements[interaction.item] {
             let frame = geometry.frame(for: rect)
-            handle.frame = interaction.resizing ? CGRect(x: frame.maxX - 32, y: frame.maxY - 32, width: 28, height: 28) : CGRect(x: frame.minX + 4, y: frame.minY + 4, width: 28, height: 28)
+            handle.frame = BoardLayoutMetrics.gridHandleFrame(in: frame, resizing: interaction.resizing)
             let value = context.text("grid.position", values: ["column": String(rect.column + 1), "row": String(rect.row + 1), "width": String(rect.width), "height": String(rect.height)])
             handle.setAccessibilityValue(value); NSAccessibility.post(element: handle, notification: .valueChanged)
         }
@@ -850,11 +914,11 @@ import AppKit
     private func setStep(_ split: LayoutSplit, step: PanelSizeStep) {
         workspace.cancelSplit()
         guard geometry.dividers[split] != nil, geometry.effectiveSteps[split] != step else { return }
-        context.presentation.send(.edit(.layout(.setStep(split, step, viewport: LayoutViewport(width: bounds.width, height: bounds.height))), undoable: false))
+        context.presentation.send(.edit(.layout(.setStep(split, step, viewport: LayoutViewport(width: gridViewportSize.width, height: gridViewportSize.height))), undoable: false))
     }
     private func begin(_ split: LayoutSplit, position: CGFloat) {
         guard let rect = geometry.dividers[split], let candidates = geometry.candidates[split] else { return }
-        let viewport = LayoutViewport(width: bounds.width, height: bounds.height)
+        let viewport = LayoutViewport(width: gridViewportSize.width, height: gridViewportSize.height)
         let center = split == .column ? rect.midX : rect.midY
         drag = (split, Double(position - center), viewport, candidates)
         context.presentation.send(.beginStepPreview(split, viewport: viewport))
@@ -877,6 +941,9 @@ import AppKit
         setStep(split, step: step)
     }
     func handleShortcut(_ event: NSEvent) -> Bool {
+        if event.keyCode == 48, activeOverlay == nil, context.focus.focusedID == nil,
+           !(window?.firstResponder is NSTextView), !event.modifierFlags.contains(.shift),
+           retainedStatus.focusEntry() { return true }
         if event.keyCode == 97, event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
            !(window?.firstResponder is NSTextView), activeOverlay == nil, composingEditor == nil {
             window?.makeFirstResponder(workspace); return true
@@ -914,6 +981,18 @@ import AppKit
             adjust(split, amount: step.rawValue - metadata.step.rawValue); return true
         }
         return false
+    }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // Route layout Undo while the window resolves key equivalents. AppKit can
+        // consume the shortcut before the board's normal keyDown handler sees it.
+        if editingGrid, gridInteraction == nil, activeOverlay == nil, trackingMenus.isEmpty,
+           event.type == .keyDown, event.modifierFlags.contains(.command),
+           event.charactersIgnoringModifiers?.lowercased() == "z",
+           let window, event.window === window, window.childWindows?.contains(where: \.isVisible) != true,
+           let responder = window.firstResponder as? NSView, !(responder is NSTextView),
+           responder === workspace || responder.isDescendant(of: workspace),
+           handleShortcut(event) { return true }
+        return super.performKeyEquivalent(with: event)
     }
     override func keyDown(with event: NSEvent) { if !handleShortcut(event), !context.focus.handle(event) { super.keyDown(with: event) } }
     /// Only own-window clicks outside the real overlay's hit region request dismissal.
@@ -974,7 +1053,7 @@ import AppKit
         guard bounds.contains(point) else { return event }
         let target = hitTest(superview.map { convert(point, to: $0) } ?? point)
         if let target, target === overlay.view || target.isDescendant(of: overlay.view) { return event }
-        if composingEditor != nil { deferredOverlayAction = .dismissOutside; return nil }
+        if composingEditor != nil { pendingReveal = nil; deferredOverlayAction = .dismissOutside; return nil }
         if event.type == .leftMouseDown, target === workspace { workspace.ignoreBackgroundDown(event) }
         dismissOverlay(restoreFocus: false); context.presentation.send(.overlayOpen(nil)); return event
     }
@@ -1002,21 +1081,27 @@ import AppKit
     }
     func route(_ request: BoardRoute) {
         guard !lifetime.isDisposed else { return }
+        retainedSelection = nil
+        pendingReveal = nil
         workspace.cancelBackgroundContact(); cancelDirectMove()
         if activeOverlay != nil, composingEditor != nil { deferredOverlayAction = .route(request); return }
         switch request {
         case .dismissOverlay: dismissOverlay(); if context.presentation.state.view.overlay != nil { context.presentation.send(.overlayOpen(nil)) }
         case .revealAgenda(let day, let anchor):
-            let handle = context.presentation.send(.revealAgenda(day, PresentationAnchor(id: "calendar.day.\(day)", rect: anchor.boardRect)))
-            guard let handle else { return }
-            Task { @MainActor [weak self] in
-                let receipt = await handle.settled.value
-                guard let self, !self.lifetime.isDisposed else { return }
-                if case .success = receipt { self.controller(.today).reveal(.day(day)) }
-                else { self.present(kind: .agenda, request: .revealAgenda(day: day, anchor: anchor)) }
+            let source = PresentationAnchor(id: anchor.returnFocusID?.rawValue ?? "calendar.day.\(day)", rect: anchor.boardRect)
+            guard let handle = context.presentation.send(.revealAgenda(day, source, presentsFallback: false)) else { return }
+            completeReveal(handle) { root, receipt in
+                if case .success = receipt { root.controller(.today).reveal(.day(day)) }
+                else { root.context.presentation.send(.overlayOpen(.agenda(day, source))) }
             }
-        case .openEvent: present(kind: .event, request: request)
-        case .openAdd: present(kind: .add, request: request)
+        case .openEvent(let id, _):
+            if let model = context.presentation.retainedDraftModel,
+               let entry = model.keptDrafts.first(where: { if case .event(let source) = $0.target { source.recordID == id } else { false } }) {
+                resumeRetainedDraft(entry.reference)
+            } else { present(kind: .event, request: request) }
+        case .openAdd(let add):
+            if let id = add.todoID, context.presentation.retainedDraftModel?.reviewKeptDraft(.local(.todo, id)) == true { return }
+            present(kind: .add, request: request)
         case .openSearch(let query, _): context.presentation.send(.searchQuery(query)); present(kind: .search, request: request)
         case .openSettings: present(kind: .settings, request: request)
         case .openMonthPicker: present(kind: .monthPicker, request: request)
@@ -1039,6 +1124,7 @@ import AppKit
         }
     }
     private func present(kind: OverlayKind, request: BoardRoute) {
+        pendingReveal = nil
         if activeOverlay != nil, composingEditor != nil, activeRoute != request { deferredOverlayAction = .present(kind, request); return }
         if activeOverlay?.kind != kind { dismissOverlay(); activeOverlay = overlayFactory(kind, context) }
         guard let overlay = activeOverlay else { return }
@@ -1057,13 +1143,38 @@ import AppKit
         if assigned == nil { edits.append(.layout(.select(slot: slot, panel: panel))) }
         edits.append(.layout(.setHidden(slot: slot, false)))
         guard let handle = context.presentation.send(.edit(.transaction(edits), undoable: false)) else { return }
-        Task { @MainActor [weak self] in
-            let receipt = await handle.settled.value
-            guard let self, !self.lifetime.isDisposed, case .success = receipt else { return }
-            self.route(.dismissOverlay); self.controller(panel).reveal(target)
+        completeReveal(handle) { root, receipt in
+            guard case .success = receipt else { return }
+            root.route(.dismissOverlay); root.controller(panel).reveal(target)
         }
     }
+    private func completeReveal(_ handle: OperationHandle, apply: @escaping @MainActor (BoardRootView, CommandReceipt) -> Void) {
+        pendingReveal = handle.id
+        let focus = context.focus.focusedID
+        let responder = responderIdentity
+        let childWindows = visibleChildWindows
+        Task { @MainActor [weak self] in
+            let receipt = await handle.settled.value
+            guard let self, !self.lifetime.isDisposed, self.pendingReveal == handle.id else { return }
+            self.pendingReveal = nil
+            // Inline panel editors can open without going through BoardRoute.
+            guard self.context.focus.focusedID == focus, self.responderIdentity == responder,
+                  self.visibleChildWindows == childWindows, self.composingEditor == nil,
+                  self.deferredOverlayAction == nil else { return }
+            apply(self, receipt)
+        }
+    }
+    private var responderIdentity: ObjectIdentifier? {
+        guard let window else { return nil }
+        let keyWindow = NSApp.keyWindow
+        let first = (keyWindow?.parent === window ? keyWindow : window)?.firstResponder
+        return ((first as? NSTextView)?.delegate as? NSView ?? first).map(ObjectIdentifier.init)
+    }
+    private var visibleChildWindows: Set<ObjectIdentifier> {
+        Set(window?.childWindows?.filter(\.isVisible).map(ObjectIdentifier.init) ?? [])
+    }
     private func dismissOverlay(restoreFocus: Bool = true) {
+        pendingReveal = nil
         if !lifetime.isDisposed, activeOverlay != nil, composingEditor != nil {
             deferredOverlayAction = restoreFocus ? .route(.dismissOverlay) : .dismissOutside; return
         }
@@ -1125,7 +1236,14 @@ import AppKit
     ]
     private func updateFeedback() {
         let state = context.presentation.state
-        let key = String(describing: state.toast?.source) + "|" + (state.toast?.messageKey ?? "") + "|" + String(describing: state.toast?.values) + "|" + String(describing: state.toast?.undoable) + "|" + String(describing: state.lastError ?? layoutFailure ?? state.snapshot.storageWarning) + "|" + state.snapshot.board.settings.language.rawValue + state.snapshot.environment.resolvedAppearance.rawValue + String(state.snapshot.board.layout.migrationNoticePending) + String(restoredPanelNotice)
+        let key = [
+            String(describing: state.toast?.source), state.toast?.messageKey ?? "",
+            String(describing: state.toast?.values), String(describing: state.toast?.undoable),
+            String(describing: state.toast?.showsUndoAction),
+            String(describing: state.lastError ?? layoutFailure ?? state.snapshot.storageWarning),
+            state.snapshot.board.settings.language.rawValue, state.snapshot.environment.resolvedAppearance.rawValue,
+            String(state.snapshot.board.layout.migrationNoticePending), String(restoredPanelNotice)
+        ].joined(separator: "|")
         guard feedbackKey != key else { return }; feedbackKey = key
         var items: [NativeRenderItem] = []
         feedback.theme = NativeTheme(appearance: state.snapshot.environment.resolvedAppearance)
@@ -1147,9 +1265,12 @@ import AppKit
                 message = context.text(toast.messageKey, values: toast.values) + "\n" + message
             }
             items.append(NativeRenderItem(id: "board.error", rect: CGRect(x: 0, y: 0, width: NativeSize.searchWidth, height: NativeSize.toolbarHeight + NativeSpace.lg), label: message, kind: .text, fill: .toastBg, color: .toastDanger))
-        } else if let toast = state.toast, !Self.routineFeedbackKeys.contains(toast.messageKey) {
+        } else if let toast = state.toast, toast.showsUndoAction || !Self.routineFeedbackKeys.contains(toast.messageKey) {
             let message = context.text(toast.messageKey, values: toast.values)
             items.append(NativeRenderItem(id: "board.toast", rect: CGRect(x: 0, y: 0, width: NativeSize.searchWidth, height: NativeSize.toolbarHeight + NativeSpace.lg), label: message, kind: .text, fill: .toastBg, color: .toastText))
+            if toast.showsUndoAction && toast.undoable {
+                items.append(NativeRenderItem(id: "action.undo", rect: .zero, label: context.text("toast.undo_action"), kind: .button, fill: .fill, color: .toastText))
+            }
         }
         if items.isEmpty && restoredPanelNotice {
             items.append(NativeRenderItem(id: "board.restored", rect: CGRect(x: 0, y: 0, width: NativeSize.searchWidth, height: NativeSize.toolbarHeight + NativeSpace.lg), label: context.text("grid.restored"), kind: .text, fill: .toastBg, color: .toastText))
@@ -1176,8 +1297,9 @@ import AppKit
         if let item = feedbackBaseItems.first, BoardFeedbackView.wraps(item) {
             // Measure each candidate width before placement so narrowing never clips
             // a later line or the independent error appended after partial success.
-            for width in [min(bounds.width, NativeSize.searchWidth), min(bounds.width, 240), min(bounds.width, 160), min(bounds.width, 96), minimumWidth] where width >= minimumWidth {
-                let requiredHeight = BoardFeedbackView.height(for: item.label, width: width)
+            let minimumMessageWidth = minimumWidth + actionWidth
+            for width in [min(bounds.width, NativeSize.searchWidth), min(bounds.width, 240), min(bounds.width, 160), min(bounds.width, 96), minimumMessageWidth] where width >= minimumMessageWidth {
+                let requiredHeight = BoardFeedbackView.height(for: item.label, width: width - actionWidth)
                 placement = BoardFeedbackPlacement.find(in: bounds, avoiding: grips, panels: panels, preferredWidth: width, minimumWidth: width, height: requiredHeight)
                 if placement != nil { break }
             }
@@ -1222,6 +1344,163 @@ import AppKit
         let presentation = context.presentation
         Task { @MainActor [weak self] in let receipt = await presentation.flushNotes(); self?.lastFlushReceipt = receipt.compact }
     }
+    func captureRetainedDrafts() -> [RetainedDraftEntry] {
+        context.presentation.retainedDraftModel?.closeRetainedCreateAdmission()
+        for controller in controllers.values { (controller as? any RetainedDraftPanel)?.refreshRetainedDraftCapture() }
+        (activeOverlay as? any RetainedDraftOverlay)?.refreshRetainedDraftCapture()
+        return context.presentation.retainedDraftModel?.captureRetainedForms() ?? []
+    }
+    func retainedDraftDrainHandles() -> [(handle: OperationHandle, reference: RetainedDraftReference)] {
+        context.presentation.retainedDraftModel?.retainedDraftDrainHandles() ?? []
+    }
+    func installRetainedDrafts(_ read: RetainedDraftRead) {
+        retainedDiagnostics = read.diagnostics
+        retainedProtection = !read.protection.isEmpty
+        retainedAcknowledgment = read.acknowledgment
+        context.presentation.retainedDraftModel?.installKeptDrafts(read.snapshot?.entries ?? [])
+        updateRetainedDrafts()
+    }
+    private func updateRetainedDrafts() {
+        guard boardIsVisible, let model = context.presentation.retainedDraftModel else { return }
+        retainedStatus.show(entries: model.keptDrafts, diagnostics: retainedDiagnostics, protected: retainedProtection)
+        if model.restoredNotes == nil { closeTemporaryRetainedNotes() }
+        if retainedViewport.isHidden && retainedStatus.hasContent { relayoutRetainedDrafts() }
+    }
+    private func relayoutRetainedDrafts() {
+        guard !isLayingOutBoard else { return }
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
+    private func layoutRetainedDrafts() -> CGFloat {
+        let spacing = NativeSpace.sm
+        let verticalBudget = bounds.height / 2 - spacing * 2
+        guard boardIsVisible, retainedStatus.hasContent, bounds.width > 0, verticalBudget >= 1 else {
+            retainedViewport.isHidden = true; temporaryRetainedNotes?.frame = .zero
+            return 0
+        }
+        let leading = BoardLayoutMetrics.padding
+        let y = bounds.minY + spacing
+        let width = max(1, min(bounds.width - leading * 2, NativeSize.searchWidth))
+        retainedViewport.isHidden = false
+        if retainedStatus.frame.width != width {
+            retainedStatus.setFrameSize(CGSize(width: width, height: max(1, retainedStatus.contentHeight)))
+            retainedStatus.needsLayout = true; retainedStatus.layoutSubtreeIfNeeded()
+        }
+        // Keep long lists and read-only content in their own scroll region.
+        let notesHeight = temporaryRetainedNotes == nil ? 0 : max(0, min(NativeSize.searchWidth / 2, (verticalBudget - spacing) / 2))
+        let notesGap = notesHeight > 0 ? spacing : 0
+        let height = max(1, min(retainedStatus.contentHeight, verticalBudget - notesHeight - notesGap))
+        let nextFrame = CGRect(x: bounds.minX + leading, y: y, width: width, height: height)
+        if retainedViewport.frame != nextFrame { retainedViewport.frame = nextFrame }
+        if retainedStatus.frame.height != retainedStatus.contentHeight {
+            retainedStatus.setFrameSize(CGSize(width: width, height: retainedStatus.contentHeight))
+        }
+        retainedViewport.updateFade()
+        if let notes = temporaryRetainedNotes {
+            notes.frame = CGRect(x: nextFrame.minX, y: nextFrame.maxY + notesGap, width: width, height: notesHeight)
+        }
+        reportRetainedDraftsFirstVisible()
+        return spacing + height + notesGap + notesHeight + spacing
+    }
+    private func reportRetainedDraftsFirstVisible() {
+        guard boardIsVisible, !retainedViewport.isHidden, let notice = retainedStatus.noticeRect,
+              retainedViewport.documentVisibleRect.intersects(notice),
+              let token = retainedAcknowledgment, !visibleAcknowledgments.contains(token),
+              let onRetainedDraftsFirstVisible else { return }
+        visibleAcknowledgments.append(token)
+        NSAccessibility.post(element: retainedStatus, notification: .valueChanged)
+        onRetainedDraftsFirstVisible(token)
+    }
+    private func resumeRetainedDraft(_ reference: RetainedDraftReference) {
+        guard boardIsVisible, composingEditor == nil, let model = context.presentation.retainedDraftModel,
+              let stored = model.keptDrafts.first(where: { $0.reference == reference }) else { return }
+        let entry = model.latestKeptDraft(stored)
+        let ticket = UUID(); retainedSelection = ticket
+        if let issue = model.retainedDraftIssue(entry) {
+            reviewRetainedIssue(entry, issue: issue); return
+        }
+        guard case .event = entry.target else { openRetainedDraft(entry, original: nil); return }
+        Task { [weak self] in
+            let result = await model.checkRetainedEvent(entry)
+            guard let self, self.boardIsVisible, self.retainedSelection == ticket,
+                  model.keptDrafts.contains(where: { $0.reference == reference }) else { return }
+            switch result {
+            case .success(let original): self.openRetainedDraft(entry, original: original)
+            case .failure(let failure): self.reviewRetainedIssue(entry, issue: RetainedDraftIssue(eventFailure: failure))
+            }
+        }
+    }
+    private func reviewRetainedIssue(_ entry: RetainedDraftEntry, issue: RetainedDraftIssue) {
+        if (activeOverlay as? any RetainedDraftOverlay)?.showRetainedIssue(entry, issue: issue) == true { return }
+        for controller in controllers.values {
+            if (controller as? any RetainedDraftPanel)?.showRetainedIssue(entry, issue: issue) == true { return }
+        }
+        dismissOverlay(restoreFocus: false)
+        retainedStatus.read(entry, issue: issue)
+    }
+    private func openRetainedDraft(_ entry: RetainedDraftEntry, original: EventRecord?) {
+        guard boardIsVisible, composingEditor == nil else { return }
+        retainedStatus.closeReading()
+        let (rect, focus) = retainedStatus.anchor(for: entry.reference)
+        let anchor = StableAnchor(target: original.map { .event($0.id) } ?? .control(focus.rawValue),
+            boardRect: retainedStatus.convert(rect, to: self), returnFocusID: focus)
+        let context: RetainedDraftContext? = if case .new(let context) = entry.target { context } else { nil }
+        if let original {
+            dismissOverlay(restoreFocus: false)
+            present(kind: .event, request: .openEvent(eventID: original.id, anchor: anchor))
+            (activeOverlay as? any RetainedDraftOverlay)?.restoreRetainedDraft(entry, original: original)
+            return
+        }
+        let quick: AddRequest.Kind? = switch entry.kind {
+        case .event: .event
+        case .todo: .todo
+        case .project where context?.timeZone != nil: .project
+        case .deadline where context?.timeZone != nil: .countdown
+        default: nil
+        }
+        if let quick {
+            let id: UUID? = if case .local(let id) = entry.target { id } else { nil }
+            dismissOverlay(restoreFocus: false)
+            present(kind: .add, request: .openAdd(AddRequest(kind: quick, day: context?.day, projectID: context?.projectID, todoID: id, anchor: anchor)))
+            (activeOverlay as? any RetainedDraftOverlay)?.restoreRetainedDraft(entry, original: nil)
+            return
+        }
+        let panel: PanelID
+        switch entry.kind {
+        case .habit: panel = .habits
+        case .subscription: panel = .subscriptions
+        case .project: panel = .projects
+        case .deadline: panel = .deadlines
+        case .notes: panel = .notes
+        default: return
+        }
+        let controller = controller(panel)
+        guard let editor = controller as? any RetainedDraftPanel else { return }
+        dismissOverlay(restoreFocus: false)
+        if panel == .notes, controller.view.window == nil || controller.view.isHiddenOrHasHiddenAncestor {
+            temporaryRetainedNotes = controller.view
+            controller.view.removeFromSuperview()
+            addSubview(controller.view)
+            controller.view.isHidden = false
+            editor.setRetainedTemporaryClose { [weak self] in
+                guard let self, self.composingEditor == nil else { return }
+                self.closeTemporaryRetainedNotes()
+                _ = self.retainedStatus.focusEntry()
+            }
+            relayoutRetainedDrafts()
+        }
+        if !editor.restoreRetainedDraft(entry, from: retainedStatus) {
+            if panel == .notes { closeTemporaryRetainedNotes() }
+            reviewRetainedIssue(entry, issue: .unavailable)
+        }
+    }
+    private func closeTemporaryRetainedNotes() {
+        guard let view = temporaryRetainedNotes else { return }
+        temporaryRetainedNotes = nil
+        (controller(for: .notes) as? any RetainedDraftPanel)?.setRetainedTemporaryClose(nil)
+        view.removeFromSuperview(); parking.addSubview(view)
+        lastLayout = nil; relayoutRetainedDrafts()
+    }
     /// Called after the application observes flushNotes; does not cancel accepted mutations or Undo work.
     func dispose() {
         guard !lifetime.isDisposed else { return }
@@ -1236,6 +1515,7 @@ import AppKit
         deferredOverlayAction = nil
         context.focus.onFocusChange = nil
         dismissOverlay(); if let layer = calendarView.layer { NativeMotion.stop(layer) }; calendarView.dispose(); workspace.dispose(); feedback.dispose()
+        retainedStatus.dispose(); retainedViewport.dispose(); retainedViewport.documentView = nil
         for controller in controllers.values { if let layer = controller.view.layer { NativeMotion.stop(layer) }; controller.dispose(); controller.view.removeFromSuperview() }; controllers = [:]
         for host in slotHosts.values { host.dispose() }; slotHosts = [:]
         for menu in menus.values { menu.dispose() }; menus = [:]

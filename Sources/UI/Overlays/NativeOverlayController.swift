@@ -51,7 +51,7 @@ import AppKit
 }
 
 /// Only the root mounts this controller. No calendar/store/OS adapter is constructed here.
-@MainActor final class NativeOverlayController: NSObject, OverlayController, NSTextFieldDelegate, NSTextViewDelegate {
+@MainActor final class NativeOverlayController: NSObject, OverlayController, RetainedDraftOverlay, NSTextFieldDelegate, NSTextViewDelegate {
     let context: BoardScreenContext
     private(set) var route: OverlayRoute
     private let host = OverlayHostView(frame: .zero)
@@ -93,6 +93,7 @@ import AppKit
     private var quickID = UUID()
     private var anchor: CGRect?
     private var placed = false
+    private var detailsAnchor: CGRect?
     private var disposed = false
     private var busy = false
     private var unknownOperation: UUID?
@@ -123,6 +124,16 @@ import AppKit
     private var presentedRoute: BoardRoute?
     private var deferredPresentation: BoardRoute?
     private var draftCommitted = false
+    private var committingRestoredEvent = false
+    private var retainedOriginalOverride: EventRecord?
+    private var committedNotesText = ""
+    private var conflictDraft: RetainedDraftEntry?
+    private var copiedConflict = false
+    private var restoredForm: RetainedEditingSession? { editingSession?.restored == nil ? nil : editingSession }
+    private var editingSession: RetainedEditingSession? {
+        let key = quickKind == "todo" ? todoDraftKey : editor?.key
+        return key.flatMap { context.presentation.retainedDraftModel?.retainedForm($0) }
+    }
     var kind: OverlayKind {
         switch route { case .event: .event; case .newEvent: .add; case .search: .search; case .settings: .settings; case .monthPicker: .monthPicker; case .calendars: .calendars; case .agenda: .agenda }
     }
@@ -216,12 +227,15 @@ import AppKit
         if composing, !sameContent(request, presentedRoute) { deferredPresentation = request; return }
         let firstPresentation = presentedRoute == nil
         let replacesContent = !sameContent(request, presentedRoute)
+        if replacesContent { detailsAnchor = nil }
         if replacesContent, presentedRoute != nil {
             closeChoices(restoreFocus: false)
             saveDraft(); surface.window?.makeFirstResponder(content)
             for input in textFields.values { input.stringValue = "" }
             datePickers.values.forEach { $0.removeFromSuperview() }; datePickers = [:]
             inlineMessage = nil; moreDetails = false; quickID = UUID(); draftCommitted = false
+            retainedOriginalOverride = nil
+            conflictDraft = nil; copiedConflict = false
             deleteStage = nil; deleteOperation = nil; ownsDeleteReceipt = false; deleteFinished = false; unknownOperation = nil; todoCompletionPending = false; busy = false
         }
         var incomingAnchor: StableAnchor?
@@ -265,7 +279,7 @@ import AppKit
         if firstPresentation || replacesContent { bindExistingPending() }
         if let focus = incomingAnchor?.returnFocusID { returningFocus = focus }
         let nextAnchor = incomingAnchor?.boardRect
-        if anchor != nextAnchor { anchor = nextAnchor; placed = false }
+        if anchor != nextAnchor { anchor = nextAnchor; placed = false; detailsAnchor = nil }
         prepareFloatingHost()
         if let panel = floatingWindow, !panel.isVisible, let parent = host.window, parent.isVisible {
             let shouldMakeKey = NSApp.isActive && parent.isKeyWindow
@@ -277,6 +291,136 @@ import AppKit
             focusInitialInput()
             if kind != .search, let layer = surface.layer { NativeMotion.apply(.popover, to: layer, reduceMotion: state.snapshot.environment.reduceMotion) }
         }
+    }
+    func restoreRetainedDraft(_ entry: RetainedDraftEntry, original: EventRecord?) {
+        _ = surface.window?.makeFirstResponder(content)
+        committedNotesText = ""
+        let zone = TimeZone(identifier: state.snapshot.clock.timeZone) ?? .current
+        switch entry.fields {
+        case .event(let form):
+            if let original {
+                editor = EventOverlayDraft(record: original, snapshot: state.snapshot)
+                retainedOriginalOverride = original
+            }
+            guard var draft = editor else { return }
+            draft.event = EventDraft(title: form.title, start: form.start.date, end: form.end.date,
+                allDay: form.allDay, calendarID: form.calendarID, location: form.location, notes: form.notes)
+            if let frequency = form.recurrenceFrequency.flatMap({ EventRecurrenceFrequency(rawValue: $0.rawValue) }) {
+                draft.event.recurrence = EventRecurrenceDraft(frequency: frequency, interval: Int(form.recurrenceIntervalText ?? "") ?? 1,
+                    end: form.recurrenceEnd.map(EventRecurrenceEnd.onDate) ?? .never, timeZoneIdentifier: form.timeZone)
+            }
+            draft.projectID = form.projectID; draft.pinned = form.pinned
+            if case .metadataFailed = entry.submission { draft.metadataRetryID = original?.id }
+            repeatIntervalText = form.recurrenceIntervalText ?? "1"; draft.repeatIntervalText = form.recurrenceIntervalText
+            committedNotesText = form.notes
+            moreDetails = !form.location.isEmpty || !form.notes.isEmpty
+            editor = draft
+        case .todo(let form):
+            guard var draft = todoEditor else { return }
+            if entry.mode == .new { draft.id = entry.id }
+            draft.title = TextDraft(text: form.title); draft.dueText = form.dueText; draft.hasDueDate = form.hasDueDate
+            draft.projectID = form.projectID; draft.frequency = form.frequency; draft.intervalText = form.intervalText
+            if let schedule = form.newScheduleID { draft.newScheduleID = schedule }
+            todoEditor = draft
+        case .project(let form):
+            quickID = entry.id; editor?.event.title = form.title; projectHasTarget = form.targetEnabled
+            if let day = form.targetDay { editor?.event.start = day.date(in: zone) }
+        case .deadline(let form):
+            quickID = entry.id; editor?.event.title = form.title; editor?.event.start = form.day.date(in: zone)
+        default: return
+        }
+        if let key = quickKind == "todo" ? todoDraftKey : editor?.key {
+            context.presentation.retainedDraftModel?.restoreRetainedForm(entry, for: key)
+            draftCommitted = false; inlineMessage = nil; render(); saveDraft(); focusInitialInput()
+        }
+    }
+
+    func refreshRetainedDraftCapture() { updateRetainedForm() }
+    func showRetainedIssue(_ entry: RetainedDraftEntry, issue: RetainedDraftIssue) -> Bool {
+        guard editingSession?.restored == entry.reference else { return false }
+        conflictDraft = entry; copiedConflict = false
+        inlineMessage = text("retained.issue." + issue.rawValue)
+        render()
+        return true
+    }
+
+    @discardableResult private func updateRetainedForm() -> RetainedEditingSession? {
+        guard !draftCommitted, let model = context.presentation.retainedDraftModel else { return nil }
+        if quickKind == "todo", let draft = todoEditor, let key = todoDraftKey {
+            let fields = retainedTodoFields(draft, captureControls: true)
+            let opening = todoOpeningDraft ?? draft
+            let target: RetainedDraftTarget = draft.original.map { .local(id: $0.id) } ??
+                .new(.init(day: todoAddContext?.day, projectID: todoAddContext?.projectID))
+            let base = draft.original?.retainedFields
+            let session = model.retainedForm(key) ?? RetainedEditingSession(id: draft.id, target: target,
+                baseline: base.map(RetainedDraftBaseline.fields), fields: retainedTodoFields(opening, captureControls: false))
+            session.fields = fields
+            model.keepRetainedForm(session, for: key)
+            return session
+        }
+        guard let draft = editor else { return nil }
+        let key = draft.key
+        let fields = retainedEventFields(eventDraft(draft), captureControls: true)
+        let opening = eventOpeningDraft ?? eventDraft(draft)
+        let target: RetainedDraftTarget
+        let baseline: RetainedDraftBaseline?
+        if let original = draft.original, quickKind == "event" {
+            target = .event(original.retainedSource(provider: model.retainedEventProvider))
+            let projectID: UUID? = if case .set(let id) = opening.metadata.projectID { id } else { nil }
+            let pinned: Bool = if case .set(let value) = opening.metadata.pinned { value } else { false }
+            baseline = .event(.init(version: opening.expectedVersion ?? original.version, projectID: projectID, pinned: pinned))
+        } else {
+            target = .new(.init(day: todoAddContext?.day, timeZone: state.snapshot.clock.timeZone,
+                calendarID: quickKind == "event" ? opening.event.calendarID : nil, projectID: todoAddContext?.projectID))
+            baseline = nil
+        }
+        // A missing existing event is never represented as a new event.
+        guard !draft.missingSource || model.retainedForm(key) != nil else { return nil }
+        let id = quickKind == "project" || quickKind == "countdown" ? quickID : UUID()
+        let session = model.retainedForm(key) ?? RetainedEditingSession(id: id, target: target, baseline: baseline,
+            fields: retainedEventFields(opening, captureControls: false))
+        session.fields = fields
+        model.keepRetainedForm(session, for: key)
+        return session
+    }
+    private func retainedTodoFields(_ draft: TodoEditorDraft, captureControls: Bool) -> RetainedDraftFields {
+        func input(_ key: String, _ value: String) -> String {
+            guard captureControls, usedFields.contains(key), let field = textFields[key] else { return value }
+            let committed = field.retainedText
+            return (field.currentEditor() as? NSTextView)?.hasMarkedText() == true ? committed : value
+        }
+        return .todo(.init(title: input("title", draft.title.text), hasDueDate: draft.hasDueDate,
+            dueText: input("todoDue", draft.dueText), projectID: draft.projectID, frequency: draft.frequency,
+            intervalText: input("todoInterval", draft.intervalText), newScheduleID: draft.newScheduleID,
+            originalScheduleID: draft.original?.recurrence?.scheduleID, originalScheduleAnchor: draft.original?.recurrence?.anchor,
+            originalCompleted: draft.original?.completed))
+    }
+    private func retainedEventFields(_ draft: EventEditorDraft, captureControls: Bool) -> RetainedDraftFields {
+        func input(_ key: String, _ value: String) -> String {
+            guard captureControls, usedFields.contains(key), let field = textFields[key] else { return value }
+            let committed = field.retainedText
+            return (field.currentEditor() as? NSTextView)?.hasMarkedText() == true ? committed : value
+        }
+        let value = draft.event
+        let zoneID = value.recurrence?.timeZoneIdentifier ?? state.snapshot.clock.timeZone
+        let zone = TimeZone(identifier: zoneID) ?? .current
+        let day = DateOnly(date: value.start, timeZone: zone) ?? state.snapshot.clock.today
+        let title = input("title", value.title)
+        if quickKind == "project" {
+            let target = draft.quickAddContext?.projectHasTarget == true
+            return .project(.init(title: title, targetDay: target ? day : nil, targetEnabled: target,
+                status: .active, colorHex: ""))
+        }
+        if quickKind == "countdown" { return .deadline(.init(title: title, day: day)) }
+        let projectID: UUID? = if case .set(let id) = draft.metadata.projectID { id } else { nil }
+        let pinned: Bool = if case .set(let value) = draft.metadata.pinned { value } else { false }
+        let end: DateOnly? = if case .onDate(let day) = value.recurrence?.end { day } else { nil }
+        return .event(.init(title: title, start: Instant(date: value.start), end: Instant(date: value.end), allDay: value.allDay,
+            calendarID: value.calendarID, timeZone: zoneID, location: input("location", value.location),
+            notes: captureControls && notes.hasMarkedText() ? committedNotesText : value.notes,
+            projectID: projectID, pinned: pinned,
+            recurrenceFrequency: value.recurrence.flatMap { RetainedDraftFields.EventFrequency(rawValue: $0.frequency.rawValue) },
+            recurrenceIntervalText: value.recurrence.map { input("repeatInterval", draft.repeatIntervalText ?? String($0.interval)) }, recurrenceEnd: end))
     }
     private func sameContent(_ a: BoardRoute, _ b: BoardRoute?) -> Bool {
         switch (a, b) {
@@ -371,20 +515,29 @@ import AppKit
             for _ in 0..<3 { layoutFloating(); render() }
             return
         }
-        surface.frame = OverlayPlacement.frame(size: preferredSize, anchor: anchor, within: bounds, previousOrigin: placed ? surface.frame.origin : nil)
+        surface.frame = embeddedFrame(in: bounds)
         placed = true
         let inset = NativeSpace.lg, header = NativeSize.compactTarget + NativeSpace.sm * 2
         scroll.frame = CGRect(x: inset, y: header, width: max(0, surface.bounds.width - inset * 2), height: max(0, surface.bounds.height - header - inset))
         render()
         for _ in 0..<2 {
-            let fitted = OverlayPlacement.frame(size: preferredSize, anchor: anchor, within: bounds, previousOrigin: surface.frame.origin)
+            let fitted = embeddedFrame(in: bounds)
             if fitted == surface.frame { break }
             surface.frame = fitted; render()
         }
     }
+    private func embeddedFrame(in bounds: CGRect) -> CGRect {
+        if let detailsAnchor {
+            let visible = bounds.insetBy(dx: NativeSpace.sm, dy: NativeSpace.sm)
+            let frame = NativeGeometry.clamp(detailsAnchor, to: visible)
+            return CGRect(origin: frame.origin, size: CGSize(width: frame.width, height: min(preferredSize.height, visible.maxY - frame.minY)))
+        }
+        return OverlayPlacement.frame(size: preferredSize, anchor: anchor, within: bounds, previousOrigin: placed ? surface.frame.origin : nil)
+    }
     private func prepareFloatingHost() {
         guard floatingWindow == nil, host.identifier?.rawValue == "board.overlay.screen", let parent = host.window, parent.isVisible else { return }
         let shouldMakeKey = NSApp.isActive && parent.isKeyWindow
+        detailsAnchor = nil
         let panel = OverlayFloatingPanel(contentRect: CGRect(origin: .zero, size: preferredSize), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.identifier = NSUserInterfaceItemIdentifier("board.overlay.window")
         panel.isReleasedWhenClosed = false; panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false; panel.level = parent.level
@@ -393,7 +546,7 @@ import AppKit
         parent.addChildWindow(panel, ordered: .above)
         for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification, NSWindow.didChangeScreenNotification] {
             floatingObservations.append(NotificationCenter.default.addObserver(forName: name, object: parent, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { guard let self else { return }; self.placed = false; self.layout(in: self.host.bounds) }
+                MainActor.assumeIsolated { guard let self else { return }; self.placed = false; self.detailsAnchor = nil; self.layout(in: self.host.bounds) }
             })
         }
         panel.orderFront(nil)
@@ -405,8 +558,12 @@ import AppKit
         guard let screen = anchorScreen.flatMap({ point in NSScreen.screens.first { $0.frame.intersects(point) } }) ?? parent.screen else { return }
         let visible = screen.visibleFrame.insetBy(dx: NativeSpace.sm, dy: NativeSpace.sm)
         let padding = NativeSpace.xxl
-        let size = CGSize(width: min(visible.width, preferredSize.width + padding * 2), height: min(visible.height, preferredSize.height + padding * 2))
-        let origin = anchorScreen.map { CGPoint(x: $0.minX, y: $0.minY - size.height - NativeSpace.sm) }
+        let detailsAnchor = self.detailsAnchor.map { NativeGeometry.clamp($0, to: visible) }
+        let availableHeight = detailsAnchor.map { $0.maxY - visible.minY } ?? visible.height
+        let size = CGSize(width: detailsAnchor?.width ?? min(visible.width, preferredSize.width + padding * 2),
+                          height: min(availableHeight, preferredSize.height + padding * 2))
+        let origin = detailsAnchor.map { CGPoint(x: $0.minX, y: $0.maxY - size.height) }
+            ?? anchorScreen.map { CGPoint(x: $0.minX, y: $0.minY - size.height - NativeSpace.sm) }
             ?? CGPoint(x: parent.frame.midX - size.width / 2, y: parent.frame.midY - size.height / 2)
         let frame = NativeGeometry.clamp(CGRect(origin: origin, size: size), to: visible)
         if panel.frame != frame { panel.setFrame(frame, display: false) }
@@ -414,7 +571,7 @@ import AppKit
         surface.frame = CGRect(x: padding, y: padding, width: max(0, frame.width - padding * 2), height: max(0, frame.height - padding * 2))
         placed = true
     }
-    func reanchor(_ rect: CGRect?) { anchor = rect; placed = false; layout(in: host.bounds) }
+    func reanchor(_ rect: CGRect?) { anchor = rect; placed = false; detailsAnchor = nil; layout(in: host.bounds) }
     func focusInitialInput() {
         if let field = textFields[route == .search ? "search" : "title"] {
             surface.window?.makeFirstResponder(field)
@@ -445,26 +602,33 @@ import AppKit
                            NativeRenderItem(id: "overlay.close", rect: CGRect(x: surface.bounds.width - NativeSize.compactTarget - NativeSpace.sm, y: NativeSpace.sm, width: NativeSize.compactTarget, height: NativeSize.compactTarget), label: text("a11y.close"), kind: .button)]
         var headerHeight = headingHeight + NativeSpace.sm * 2
         var bodyError: String?
-        let hasFixedCancel: Bool = if case .event = route { editor != nil && deleteStage == nil } else { false }
-        let footerHeight = NativeSize.compactTarget + NativeSpace.xs
+        let hasFixedCancel: Bool = if case .event = route { editor != nil && deleteStage == nil && restoredForm == nil } else { false }
+        let formActions = kind == .event || (kind == .add && quickKind != "todo") ? eventFormActions() : []
+        let discard = NativeRenderItem(id: "overlay.cancel", rect: .zero, label: text("event.discard_changes"), kind: .button)
+        let actions = formActions.isEmpty && hasFixedCancel ? [discard] : formActions
+        let preferredFooter = moreDetails && quickKind == "event" && !formActions.isEmpty ? formActions : hasFixedCancel ? [discard] : []
+        let actionHeight = NativeSize.compactTarget + NativeSpace.xs
+        let footerHeight = preferredFooter.isEmpty ? 0 : CGFloat(preferredFooter.count) * (actionHeight + NativeSpace.xs) - NativeSpace.xs
+        let footerReserve = footerHeight + NativeSize.compactTarget + NativeSpace.lg
         if let inlineMessage {
             let width = max(0, surface.bounds.width - NativeSpace.lg * 2)
             let attributes = NativeFont.attributes(font: NativeFont.body, color: theme.color(.danger), truncation: .byWordWrapping)
             let height = max(NativeSize.compactTarget, (inlineMessage as NSString).boundingRect(with: CGSize(width: max(1, width - NativeSpace.lg), height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes).height + NativeSpace.sm)
-            let reserve = NativeSize.compactTarget + NativeSpace.lg + (hasFixedCancel ? footerHeight : 0)
-            if headerHeight + height + NativeSpace.xs + reserve <= surface.bounds.height {
+            if headerHeight + height + NativeSpace.xs + footerReserve <= surface.bounds.height {
                 headerItems.append(NativeRenderItem(id: "overlay.error", rect: CGRect(x: NativeSpace.lg, y: headerHeight, width: width, height: height), label: inlineMessage, kind: .text, color: .danger))
                 headerHeight += height + NativeSpace.xs
             } else { bodyError = inlineMessage }
         }
-        let fixedCancel = hasFixedCancel && surface.bounds.height >= headerHeight + footerHeight + NativeSize.compactTarget + NativeSpace.lg
-        let footerY = max(headerHeight, surface.bounds.height - NativeSpace.lg - footerHeight)
-        if fixedCancel {
-            headerItems.append(NativeRenderItem(id: "overlay.cancel", rect: CGRect(x: NativeSpace.lg, y: footerY, width: max(0, surface.bounds.width - NativeSpace.lg * 2), height: footerHeight), label: text("event.discard_changes"), kind: .button))
+        let footerActions = surface.bounds.height >= headerHeight + footerReserve ? preferredFooter : []
+        let footerY = surface.bounds.height - NativeSpace.lg - (footerActions.isEmpty ? 0 : footerHeight)
+        let viewportWidth = max(0, surface.bounds.width - NativeSpace.lg * 2)
+        let footerItems = footerActions.enumerated().map { index, action in
+            var item = action
+            item.rect = CGRect(x: NativeSpace.lg, y: footerY + CGFloat(index) * (actionHeight + NativeSpace.xs),
+                               width: viewportWidth, height: actionHeight)
+            return item
         }
-        surface.update(items: headerItems)
-        let scrollBottom = fixedCancel ? footerY : surface.bounds.height - NativeSpace.lg
-        scroll.frame = CGRect(x: NativeSpace.lg, y: headerHeight, width: max(0, surface.bounds.width - NativeSpace.lg * 2), height: max(0, scrollBottom - headerHeight))
+        scroll.frame = CGRect(x: NativeSpace.lg, y: headerHeight, width: viewportWidth, height: max(0, footerY - headerHeight))
         renderItems = []; itemActions = [:]; usedFields = []; usedDates = []; y = 0
         bodyWidth = max(scroll.contentSize.width, NativeSize.monthPickerWidth - NativeSpace.lg * 2)
         usedNotes = false
@@ -477,15 +641,29 @@ import AppKit
         case .calendars: renderCalendars()
         case .agenda(let day, _): renderAgenda(day)
         }
+        for var action in actions where !footerActions.contains(where: { $0.id == action.id }) {
+            action.rect = CGRect(x: 0, y: y, width: bodyWidth, height: actionHeight)
+            renderItems.append(action)
+            y += actionHeight + NativeSpace.xs
+        }
+        if hasFixedCancel, editor?.missingSource == false, !formActions.isEmpty { y += NativeSize.overflowEdge }
+        if conflictDraft != nil {
+            row("overlay.copyKept", label: text("retained.copy"))
+            if copiedConflict { paragraph("overlay.copiedKept", text("retained.copied")) }
+        }
         if notesScroll.isHidden == usedNotes { notesScroll.isHidden = !usedNotes }
-        if hasFixedCancel && !fixedCancel { row("overlay.cancel", label: text("event.discard_changes")) }
-        for (id, field) in textFields { field.isHidden = !usedFields.contains(id); field.textColor = theme.color(.textPrimary); field.backgroundColor = theme.color(.raised) }
+        for (id, field) in textFields {
+            field.isHidden = !usedFields.contains(id)
+            field.isEditable = conflictDraft == nil
+            field.textColor = theme.color(.textPrimary); field.backgroundColor = theme.color(.raised)
+        }
         for (id, picker) in datePickers { picker.isHidden = !usedDates.contains(id) }
         content.frame = CGRect(x: 0, y: 0, width: bodyWidth, height: max(y, scroll.contentSize.height))
+        surface.update(items: headerItems + footerItems)
         content.update(items: renderItems); scroll.updateFade(); registerNativeFocus()
-        let requiredHeight = ceil(headerHeight + y + NativeSpace.lg + (fixedCancel ? footerHeight : 0))
+        let requiredHeight = ceil(headerHeight + y + NativeSpace.lg + (footerActions.isEmpty ? 0 : footerHeight))
         measuredHeight = requiredHeight
-        let naturalWidth = (headerItems + renderItems).map { item -> CGFloat in
+        let naturalWidth = (headerItems + footerItems + renderItems).map { item -> CGFloat in
             let font = item.kind == .text ? NativeFont.body : NativeFont.primary
             return ceil((item.label as NSString).size(withAttributes: [.font: font]).width) + NativeSpace.lg * 4
         }.max() ?? 0
@@ -496,7 +674,7 @@ import AppKit
         if !layingOut, host.bounds.width > 0, host.bounds.height > 0 {
             if floatingWindow != nil { layout(in: host.bounds) }
             else {
-                let fitted = OverlayPlacement.frame(size: preferredSize, anchor: anchor, within: host.bounds, previousOrigin: surface.frame.origin)
+                let fitted = embeddedFrame(in: host.bounds)
                 if fitted != surface.frame { layout(in: host.bounds) }
             }
         }
@@ -566,13 +744,14 @@ import AppKit
         y += NativeSize.compactTarget + NativeSpace.sm
         return input
     }
-    private func date(_ id: String, key: String, value: Date, enabled: Bool = true, time: Bool = true) {
+    private func date(_ id: String, key: String, value: Date, enabled: Bool = true, time: Bool = true, locale: Locale? = nil) {
         label(id, key)
         let picker: NativeDatePicker
         if let existing = datePickers[id] { picker = existing } else {
             picker = NativeDatePicker(label: text(key), identifier: "overlay." + id, timeZone: TimeZone(identifier: state.snapshot.clock.timeZone) ?? .current)
             picker.target = self; picker.action = #selector(dateChanged(_:)); datePickers[id] = picker; content.addSubview(picker)
         }
+        if let locale, picker.locale != locale { picker.locale = locale }
         if picker.currentEditor() == nil && picker.dateValue != value { picker.dateValue = value }
         usedDates.insert(id); picker.setAccessibilityLabel(text(key)); picker.isEnabled = enabled
         picker.datePickerElements = time ? [.yearMonthDay, .hourMinute] : [.yearMonthDay]
@@ -615,12 +794,44 @@ import AppKit
                 }
             }
         }
-        row("overlay.save", label: text("event.save"), enabled: !busy, fill: .fill)
-        row("overlay.cancel", label: text("event.discard_changes"), enabled: !busy)
+        row("overlay.save", label: text("event.save"), enabled: !busy && conflictDraft == nil, fill: .fill)
+        if restoredForm != nil { row("overlay.discardKept", label: text("retained.discard"), enabled: !busy) }
+        row("overlay.cancel", label: text(restoredForm == nil ? "event.discard_changes" : "retained.close"), enabled: !busy)
+    }
+    private var deletionNeedsRefresh: Bool {
+        guard let id = deleteOperation else { return false }
+        return state.pending.contains { $0.id == id && $0.phase == .unknown }
+    }
+    private func eventFormActions() -> [NativeRenderItem] {
+        guard let editor, deleteStage == nil, !deleteFinished, !deletionNeedsRefresh else { return [] }
+        func action(_ id: String, _ key: String, enabled: Bool = true,
+                    color: NativeColorToken = .textPrimary, fill: NativeColorToken? = nil) -> NativeRenderItem {
+            NativeRenderItem(id: id, rect: .zero, label: text(key), kind: .button, enabled: enabled, fill: fill, color: color)
+        }
+        let saveKey: String
+        if editor.metadataRetryID != nil { saveKey = "error.partial_retry" }
+        else if quickKind == "project" { saveKey = "projects.submit_add" }
+        else if quickKind == "countdown" { saveKey = "deadlines.submit_add" }
+        else if editor.isReadOnly { saveKey = "event.save_link" }
+        else { saveKey = editor.original == nil ? "event.submit_add" : "event.save_changes" }
+        var actions: [NativeRenderItem] = []
+        if canDelete(editor) && conflictDraft == nil {
+            actions.append(action("overlay.delete", "event.delete", enabled: !busy, color: .danger))
+        }
+        actions.append(action("overlay.save", busy ? "toast.event_saving" : saveKey,
+                              enabled: !busy && !editor.missingSource && conflictDraft == nil, color: .toastText, fill: .fill))
+        if unknownOperation != nil { actions.append(action("overlay.reconcile", "error.retry_action")) }
+        if restoredForm != nil {
+            actions.append(action("overlay.discardKept", "retained.discard", enabled: !busy))
+            actions.append(action("overlay.cancel", "retained.close", enabled: !busy))
+        } else {
+            actions.append(action("overlay.cancel", "event.discard_changes"))
+        }
+        return actions
     }
     private func renderEvent() {
         guard let editor else {
-            if let id = deleteOperation, state.pending.contains(where: { $0.id == id && $0.phase == .unknown }) {
+            if deletionNeedsRefresh {
                 paragraph("overlay.delete.unknown", text("event.delete_unknown")); row("overlay.delete.refresh", label: text("accounts.refresh"))
             }
             return
@@ -642,12 +853,12 @@ import AppKit
             return
         }
         if deleteFinished { paragraph("overlay.delete.partial", text("event.delete_partial")); return }
-        if let id = deleteOperation, state.pending.contains(where: { $0.id == id && $0.phase == .unknown }) {
+        if deletionNeedsRefresh {
             paragraph("overlay.delete.unknown", text("event.delete_unknown"))
             row("overlay.delete.refresh", label: text("accounts.refresh"))
             return
         }
-        let sourceEditable = !editor.isReadOnly && editor.metadataRetryID == nil && !busy
+        let sourceEditable = !editor.isReadOnly && editor.metadataRetryID == nil && !busy && conflictDraft == nil
         if case .newEvent = route { row("overlay.kind", label: text("quick.kind") + ": " + text("quick.kind_" + quickKind), kind: .menuButton, enabled: !busy) }
         if editor.isReadOnly { paragraph("overlay.readonly", text("event.readonly_hint")) }
         field("title", key: "event.field_title", value: editor.event.title, enabled: sourceEditable)
@@ -655,8 +866,8 @@ import AppKit
             let calendar = state.snapshot.calendar.calendars.first { $0.id == editor.event.calendarID }
             row("overlay.calendar", label: text("event.calendar") + ": " + (calendar?.title ?? text("error.no_writable")), kind: .menuButton, enabled: sourceEditable)
             if state.snapshot.board.hiddenCalendarIDs.contains(editor.event.calendarID) { paragraph("overlay.hidden", text("event.hidden_calendar_help")) }
-            date("start", key: "event.field_start", value: editor.event.start, enabled: sourceEditable, time: !editor.event.allDay)
-            date("end", key: "event.field_end", value: editor.event.end, enabled: sourceEditable, time: !editor.event.allDay)
+            date("start", key: "event.field_start", value: editor.event.start, enabled: sourceEditable, time: !editor.event.allDay, locale: boardLocale)
+            date("end", key: "event.field_end", value: editor.event.end, enabled: sourceEditable, time: !editor.event.allDay, locale: boardLocale)
             row("overlay.allday", label: text("event.all_day"), kind: .checkBox, enabled: sourceEditable, checked: editor.event.allDay)
             if editor.original == nil {
                 let frequency = editor.event.recurrence?.frequency.rawValue ?? "none"
@@ -682,6 +893,7 @@ import AppKit
                 notesScroll.frame = CGRect(x: NativeSpace.xs, y: y, width: max(0, bodyWidth - NativeSpace.sm), height: NativeSize.compactTarget * 3)
                 notes.isEditable = sourceEditable
                 if notes.window?.firstResponder !== notes, !notes.hasMarkedText(), notes.string != editor.event.notes { notes.string = editor.event.notes }
+                if !notes.hasMarkedText() { committedNotesText = notes.string }
                 notes.frame.size.width = notesScroll.contentSize.width
                 let limit = max(NativeSize.compactTarget * 3, (floatingWindow?.screen?.visibleFrame.height ?? host.bounds.height) - NativeSpace.xxl * 2)
                 if let manager = notes.layoutManager, let container = notes.textContainer {
@@ -696,18 +908,11 @@ import AppKit
                 y += height + NativeSpace.sm
             }
             if editor.original?.item.recurring == true { paragraph("overlay.occurrence", text("event.this_occurrence")) }
-            if editor.externalChange(in: state.snapshot) { paragraph("overlay.changed", text("error.stale_conflict")) }
+            if retainedOriginalOverride == nil, editor.externalChange(in: state.snapshot) { paragraph("overlay.changed", text("error.stale_conflict")) }
         } else {
             if quickKind == "project" { row("overlay.project.target", label: text("projects.target_date_optional"), kind: .checkBox, enabled: !busy, checked: projectHasTarget) }
             date("start", key: "calendar.date", value: editor.event.start, enabled: !busy && (quickKind != "project" || projectHasTarget), time: false)
         }
-        let saveKey = editor.metadataRetryID != nil ? "error.partial_retry" : quickKind == "project" ? "projects.submit_add" : quickKind == "countdown" ? "deadlines.submit_add" : editor.isReadOnly ? "event.save_link" : editor.original == nil ? "event.submit_add" : "event.save_changes"
-        if canDelete(editor) { row("overlay.delete", label: text("event.delete"), enabled: !busy); renderItems[renderItems.count - 1].color = .danger }
-        row("overlay.save", label: text(busy ? "toast.event_saving" : saveKey), enabled: !busy && !editor.missingSource, fill: .fill)
-        if unknownOperation != nil { row("overlay.reconcile", label: text("error.retry_action")) }
-        if case .newEvent = route { row("overlay.cancel", label: text("event.discard_changes")) }
-        else if editor.missingSource { row("overlay.cancel", label: text("event.discard_changes")) }
-        else { y += NativeSize.overflowEdge }
     }
     private func renderSearch() {
         let value = state.drafts[.search]?.textValue?.text ?? state.view.query
@@ -731,7 +936,8 @@ import AppKit
         let canGoBack = pickerYear > 1, canGoForward = pickerYear < 9999
         row("overlay.year.previous", label: "‹ " + (canGoBack ? String(pickerYear - 1) : text("a11y.prev_year")), enabled: canGoBack)
         row("overlay.year.next", label: (canGoForward ? String(pickerYear + 1) : text("a11y.next_year")) + " ›", enabled: canGoForward)
-        let formatter = DateFormatter(); formatter.locale = Locale(identifier: state.snapshot.environment.localeIdentifier)
+        let formatter = DateFormatter()
+        formatter.locale = boardLocale
         let months = formatter.shortMonthSymbols ?? []
         for (index, rect) in NativeGeometry.grid(in: CGRect(x: 0, y: y, width: bodyWidth, height: NativeSize.compactTarget * 4 + NativeSpace.sm * 4), columns: 3, rows: 4).enumerated() {
             renderItems.append(NativeRenderItem(id: "overlay.month.\(index + 1)", rect: rect.insetBy(dx: NativeSpace.xxs, dy: NativeSpace.xxs), label: months.indices.contains(index) ? months[index] : String(index + 1), kind: .button,
@@ -741,8 +947,18 @@ import AppKit
     }
     private func renderCalendars() {
         let snapshot = state.snapshot
-        paragraph("overlay.calendar.count", text("accounts.count", ["0": String(snapshot.calendar.calendars.count)]) + " · " + (snapshot.board.hiddenCalendarIDs.isEmpty ? text("accounts.all_shown") : text("accounts.hidden", ["0": String(snapshot.board.hiddenCalendarIDs.count)])))
-        if let refreshedAt = snapshot.calendarRefreshedAt { let formatter = DateFormatter(); formatter.timeStyle = .short; paragraph("overlay.updated", text("accounts.updated", ["0": formatter.string(from: refreshedAt)])) }
+        let count = snapshot.calendar.calendars.count
+        let calendarCount = text(count == 1 ? "accounts.count_one" : "accounts.count", ["0": String(count)])
+        let hiddenCount = snapshot.board.hiddenCalendarIDs.count
+        let visibility = hiddenCount == 0 ? text("accounts.all_shown") : text("accounts.hidden", ["0": String(hiddenCount)])
+        paragraph("overlay.calendar.count", calendarCount + " · " + visibility)
+        if let refreshedAt = snapshot.calendarRefreshedAt {
+            let formatter = DateFormatter()
+            formatter.locale = boardLocale
+            formatter.timeZone = TimeZone(identifier: snapshot.clock.timeZone) ?? .current
+            formatter.timeStyle = .short
+            paragraph("overlay.updated", text("accounts.updated", ["0": formatter.string(from: refreshedAt)]))
+        }
         if snapshot.calendar.calendars.isEmpty, snapshot.calendarAuthorization == .authorized { paragraph("overlay.calendar.empty", text("accounts.empty")) }
         var account: String?
         for calendar in snapshot.calendar.calendars.sorted(by: { ($0.account, $0.title, $0.id) < ($1.account, $1.title, $1.id) }) {
@@ -766,6 +982,9 @@ import AppKit
             row("overlay.refresh", label: text(isRefreshing ? progress : action), enabled: !isRefreshing, height: 44)
         }
         row("overlay.accounts", label: text("accounts.manage"))
+    }
+    private var boardLocale: Locale {
+        Locale(identifier: state.snapshot.board.settings.language == .ko ? "ko_KR" : "en_US")
     }
     private func renderAgenda(_ day: DateOnly) {
         let zone = TimeZone(identifier: state.snapshot.clock.timeZone) ?? .current
@@ -854,12 +1073,22 @@ import AppKit
         switch id {
         case "overlay.close": if deleteStage != nil { cancelDelete() } else { requestDismiss() }
         case "overlay.cancel": cancelDraft()
+        case "overlay.discardKept":
+            if let reference = restoredForm?.restored { context.presentation.retainedDraftModel?.onRequestDiscardRetainedDraft?(reference) }
+        case "overlay.copyKept":
+            if let conflictDraft, RetainedDraftStatusView.writePlainText(RetainedDraftStatusView.plainText(conflictDraft, context: context)) {
+                copiedConflict = true; render()
+            }
         case "overlay.delete": beginDelete()
         case "overlay.delete.cancel": cancelDelete()
         case "overlay.delete.discard": discardForDelete()
         case "overlay.delete.confirm": confirmDelete()
         case "overlay.delete.refresh": refresh()
-        case "overlay.more": moreDetails.toggle(); layout(in: host.bounds)
+        case "overlay.more":
+            // Keep the header stationary and let the existing form viewport scroll when the
+            // added fields need more room than the screen has below the editor.
+            if detailsAnchor == nil { detailsAnchor = floatingWindow?.frame ?? surface.frame }
+            moreDetails.toggle(); layout(in: host.bounds)
         case "overlay.allday":
             guard editor?.isReadOnly == false, !busy else { return }; editor?.event.allDay.toggle()
             if editor?.event.allDay == true, var value = editor?.event {
@@ -953,7 +1182,9 @@ import AppKit
         case "overlay.kind":
             return showChoices(at: item, selected: quickKind, options: ["event", "countdown", "project", "todo"].map { ($0, text("quick.kind_" + $0)) }) { [weak self] raw in
                 guard let self, !self.composing, let selected = AddRequest.Kind(rawValue: raw) else { return }
-                self.saveDraft(); self.quickKind = raw
+                self.saveDraft()
+                if self.quickKind != raw { self.quickID = UUID() }
+                self.quickKind = raw
                 var next = self.todoAddContext ?? AddRequest(kind: selected); next.kind = selected; next.todoID = nil
                 self.todoAddContext = next
                 if selected == .todo { self.prepareTodo(next) }
@@ -1123,6 +1354,7 @@ import AppKit
     }
     private func saveDraft() {
         guard !draftCommitted else { return }
+        updateRetainedForm()
         if quickKind == "todo" {
             guard let todoEditor, let todoDraftKey else { return }
             if !busy, !composing, context.presentation.state.drafts[todoDraftKey] == nil, todoEditor == todoOpeningDraft { return }
@@ -1135,34 +1367,64 @@ import AppKit
     }
     private func cancelDraft() {
         guard !composing else { return }
+        if restoredForm != nil { requestDismiss(); return }
         draftCommitted = true
         if let key = quickKind == "todo" ? todoDraftKey : editor?.key { context.presentation.clearDraft(key) }
         requestDismiss()
     }
     private func saveTodo() {
-        guard !busy, !composing, let draft = todoEditor, let key = todoDraftKey else { return }
+        guard !busy, !composing, conflictDraft == nil, let draft = todoEditor, let key = todoDraftKey else { return }
         guard !todoSourceMissing else { showFailure(AppFailure(code: .boardConflict, messageKey: "todo.deleted_draft")); return }
+        let model = context.presentation.retainedDraftModel
+        let retained = updateRetainedForm()
+        guard model?.canSaveRetained(retained) != false else { return }
         let intent: PanelIntent
         switch draft.intent(snapshot: state.snapshot) {
         case .failure(let failure): showFailure(failure); return
-        case .success(nil): draftCommitted = true; context.presentation.clearDraft(key); requestDismiss(); return
+        case .success(nil):
+            if let reference = retained?.restored { model?.settleKeptDraft(reference, resolution: .saved) }
+            draftCommitted = true; context.presentation.clearDraft(key); requestDismiss(); return
         case .success(let value?): intent = value
         }
         do { _ = try PanelDomain.apply(intent, to: state.snapshot.board, now: state.snapshot.clock.now, today: state.snapshot.clock.today) }
         catch { showFailure(AppFailure(code: .validationFailed, messageKey: "error.validation")); return }
         busy = true; inlineMessage = nil; render()
-        guard let handle = context.presentation.send(.edit(.panel(intent), undoable: true)) else { busy = false; render(); return }
         let presentation = context.presentation
-        Task { [weak self, weak presentation] in
-            let receipt = await handle.settled.value
-            if case .success = receipt, let presentation, presentation.state.drafts[key]?.todoEditorValue == draft { presentation.clearDraft(key) }
-            guard let self, !self.disposed, self.quickKind == "todo", self.todoDraftKey == key, self.todoEditor?.id == draft.id else { return }
-            switch receipt {
-            case .success: self.busy = false; self.draftCommitted = true; self.requestDismiss()
-            case .failure(let failure, _):
-                self.busy = failure.committed == .unknown
-                if self.busy { self.unknownOperation = handle.id }
-                self.showFailure(failure)
+        submitSave(.edit(.panel(intent), undoable: true), retained: retained) { [weak self, weak presentation] handle in
+            Task { [weak self, weak presentation] in
+                let receipt = await handle.settled.value
+                model?.finishRetainedSave(retained, operation: handle.id, receipt: receipt)
+                if case .success = receipt, let presentation, presentation.state.drafts[key]?.todoEditorValue == draft { presentation.clearDraft(key) }
+                guard let self, !self.disposed, self.quickKind == "todo", self.todoDraftKey == key, self.todoEditor?.id == draft.id else { return }
+                switch receipt {
+                case .success: self.busy = false; self.draftCommitted = true; self.requestDismiss()
+                case .failure(let failure, _):
+                    self.busy = failure.committed == .unknown
+                    if self.busy { self.unknownOperation = handle.id }
+                    self.showFailure(failure)
+                }
+            }
+        }
+    }
+    private func submitSave(_ command: BoardCommand, feedback: PresentationFeedback? = nil, retained: RetainedEditingSession?,
+                            admitted: @escaping @MainActor (OperationHandle) -> Void) {
+        guard let retained, retained.needsCreateMark, let model = context.presentation.retainedDraftModel else {
+            if let handle = context.presentation.send(.command(command, feedback: feedback)) {
+                retained?.begin(handle); admitted(handle)
+            } else { busy = false; render() }
+            return
+        }
+        let route = presentedRoute
+        Task { [weak self] in
+            let result = await model.admitRetainedCreate(retained, command: command, feedback: feedback) {
+                guard let self, !self.disposed, !self.composing else { return false }
+                return self.presentedRoute == route && self.editingSession === retained
+            }
+            switch result {
+            case .success(let handle): admitted(handle)
+            case .failure(let failure):
+                guard let self, !self.disposed, self.presentedRoute == route, self.editingSession === retained else { return }
+                self.busy = false; self.showFailure(failure)
             }
         }
     }
@@ -1188,9 +1450,31 @@ import AppKit
             }
         }
     }
-    private func save() {
+    private func save(checkedRetainedOriginal: Bool = false) {
         if quickKind == "todo" { saveTodo(); return }
-        guard deleteStage == nil, !busy, !composing, var editor else { return }
+        guard deleteStage == nil, !busy, !composing, conflictDraft == nil, var editor else { return }
+        let model = context.presentation.retainedDraftModel
+        let retained = updateRetainedForm()
+        guard model?.canSaveRetained(retained) != false else { return }
+        if !checkedRetainedOriginal, let model, let entry = retained?.restoredEntry, case .event = entry.target {
+            guard !committingRestoredEvent else { return }
+            committingRestoredEvent = true
+            Task { [weak self] in
+                let result = await model.checkRetainedEvent(entry)
+                guard let self, !self.disposed else { return }
+                self.committingRestoredEvent = false
+                guard self.editingSession?.restored == entry.reference else { return }
+                switch result {
+                case .success:
+                    self.save(checkedRetainedOriginal: true)
+                case .failure(let error):
+                    if let current = self.updateRetainedForm()?.restoredEntry {
+                        model.onReviewRetainedDraft?(current, RetainedDraftIssue(eventFailure: error))
+                    }
+                }
+            }
+            return
+        }
         guard !editor.missingSource else { showFailure(AppFailure(code: .eventNotFound, messageKey: "event.deleted_draft")); return }
         if editor.original == nil, editor.event.recurrence != nil, quickKind == "event" {
             guard let interval = Int(repeatIntervalText), (1...999).contains(interval) else {
@@ -1220,20 +1504,23 @@ import AppKit
         }
         let feedback = quickKind == "project" ? "toast.project_added" : quickKind == "countdown" ? "toast.countdown_added" : "toast.event_saving"
         busy = true; inlineMessage = nil; render()
-        guard let handle = context.presentation.send(.command(command, feedback: PresentationFeedback(messageKey: feedback))) else { busy = false; render(); return }
         let presentation = context.presentation
         let submittedDraft = eventDraft(editor)
-        Task { [weak self, weak presentation] in
+        submitSave(command, feedback: PresentationFeedback(messageKey: feedback), retained: retained) { [weak self, weak presentation] handle in
+          Task { [weak self, weak presentation] in
             let receipt = await handle.settled.value
+            model?.finishRetainedSave(retained, operation: handle.id, receipt: receipt)
             // Accepted writes settle shared drafts even after root disposes the surface.
             if case .success(let result, _) = receipt, let presentation,
                presentation.state.drafts[editor.key]?.eventEditorValue == submittedDraft {
                 presentation.clearDraft(editor.key)
                 if case .eventSaved(let saved) = result, saved.metadataStatus == .failed {
-                    presentation.setDraft(.event(saved.savedEvent.id), value: .eventEditor(EventEditorDraft(event: saved.savedEvent.draft, metadata: submittedDraft.metadata, expectedVersion: saved.savedEvent.version)))
+                    let key = DraftKey.event(saved.savedEvent.id)
+                    if let retained { model?.keepRetainedForm(retained, for: key) }
+                    presentation.setDraft(key, value: .eventEditor(EventEditorDraft(event: saved.savedEvent.draft, metadata: submittedDraft.metadata, expectedVersion: saved.savedEvent.version)))
                 }
             }
-            guard let self, !self.disposed else { return }
+            guard let self, !self.disposed, self.editor?.key == editor.key else { return }
             self.busy = false
             switch receipt {
             case .success(.eventSaved(let result), _):
@@ -1249,6 +1536,7 @@ import AppKit
                 if failure.committed == .unknown { self.unknownOperation = handle.id; self.busy = true }
                 self.showFailure(failure)
             }
+          }
         }
     }
     func controlTextDidChange(_ notification: Notification) {
@@ -1290,7 +1578,10 @@ import AppKit
         if selector == #selector(NSResponder.insertNewline(_:)) { save(); return true }
         return false
     }
-    func textDidChange(_ notification: Notification) { editor?.event.notes = notes.string; saveDraft(); if moreDetails { render() }; resumePresentation() }
+    func textDidChange(_ notification: Notification) {
+        if !notes.hasMarkedText() { committedNotesText = notes.string }
+        editor?.event.notes = notes.string; saveDraft(); if moreDetails { render() }; resumePresentation()
+    }
     func controlTextDidEndEditing(_ notification: Notification) { resumePresentation() }
     private func resumePresentation() {
         guard !composing else { return }
@@ -1298,7 +1589,10 @@ import AppKit
         else if quickKind == "todo" { render() }
     }
     func controlTextDidBeginEditing(_ notification: Notification) {
-        if let input = notification.object as? NativeTextField, let id = textFields.first(where: { $0.value === input })?.key { context.focus.focus(FocusID("overlay." + id)) }
+        if let input = notification.object as? NativeTextField, let id = textFields.first(where: { $0.value === input })?.key {
+            _ = input.retainedText
+            context.focus.focus(FocusID("overlay." + id))
+        }
     }
     func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         guard !textView.hasMarkedText() else { return false }
@@ -1328,7 +1622,7 @@ import AppKit
             targets.append(target)
         }
         focusOrder = [FocusID("overlay.close")] + ordering.sorted { $0.0 < $1.0 }.map(\.1)
-        if surface.items.contains(where: { $0.id == "overlay.cancel" }) { focusOrder.append(FocusID("overlay.cancel")) }
+        focusOrder += surface.items.filter { $0.id != "overlay.close" && $0.isInteractive && $0.enabled }.map(\.focusID)
         context.focus.register(owner: self, targets: targets)
     }
     private func moveFocus(forward: Bool) {
@@ -1389,6 +1683,7 @@ import AppKit
     }
     func dismiss() {
         guard !composing else { return }
+        detailsAnchor = nil
         saveDraft(); closeChoices(restoreFocus: false); host.isHidden = true; floatingWindow?.orderOut(nil)
     }
     private func requestDismiss() {

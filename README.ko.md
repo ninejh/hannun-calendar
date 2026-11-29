@@ -1,42 +1,44 @@
-# Hannun Calendar
+# 한눈 캘린더
 
 [English](README.md)
 
-Mac 바탕화면에서 일정과 프로젝트, 메모, 구독, 할 일, 습관, 세계 시계, 집중 타이머를 함께 보는 네이티브 캘린더 보드입니다. macOS에 연결된 캘린더는 EventKit을 사용하며 보드 데이터는 이 Mac에 저장됩니다. [MIT 라이선스](LICENSE)를 따릅니다.
+한눈 캘린더는 Mac 바탕화면에서 일정과 마감, 프로젝트, 메모를 함께 보는 오픈소스 캘린더 보드예요. 보드의 격자에 달력과 최대 네 개의 패널을 배치할 수 있어요. 보드의 빈 곳을 길게 눌러 배치 편집을 열면 달력과 패널을 옮기고 크기를 조절할 수 있어요. 각 패널 제목의 메뉴에서 표시할 패널을 골라 보세요.
 
-달력과 네 개의 선택 패널을 자유 격자에서 옮기고 크기를 조절할 수 있습니다. 보드의 빈 배경을 길게 눌러 편집에 들어가고, 편집 중 패널 제목에서 패널을 바꿉니다. 패널 선택과 배치는 로컬에 저장됩니다. 편집 테두리는 움직이지 않으며 일상적인 저장/Undo 안내는 줄이고 부분 저장 설명과 오류는 보존합니다.
+오늘, 중요한 마감, 진행 중인 프로젝트, 빠른 메모, 정기 결제, 할 일, 습관 체크, 세계 시계, 집중 타이머 중에서 고를 수 있어요. 정기 결제에서는 다음 결제일과 월평균 예상액을 볼 수 있어요. 매일 실천할 습관을 등록하거나, 도시를 추가해 그곳의 현재 시각을 확인해 보세요.
 
-## 베타 다운로드
+## 1.0.0 다운로드
 
-Hannun Calendar **v1.0.0-beta.13**은 Apple Silicon과 macOS 14 이상을 지원합니다. 앱 버전은 **1.0**, 빌드는 **7**입니다.
+한눈 캘린더 **1.0.0(빌드 8)**은 첫 정식 버전이에요. macOS 14 Sonoma 이상을 사용하는 Apple Silicon Mac(M 시리즈)에서 쓸 수 있어요.
 
-beta.6 이하에는 업데이트 기능이 없어 업데이트 기능이 포함된 버전을 한 번 직접 설치해야 합니다. 이후 업데이트는 자동으로 확인하며 설치는 사용자가 선택합니다.
+[Mac용 다운로드](https://hannun-calendar.vercel.app/#download) · [설치와 백업 안내](INSTALL.md#한국어)
 
-[DMG](https://github.com/ninejh/hannun-calendar/releases/download/v1.0.0-beta.13/Hannun-Calendar-arm64.dmg) · [ZIP](https://github.com/ninejh/hannun-calendar/releases/download/v1.0.0-beta.13/Hannun-Calendar-arm64.zip) · [SHA256SUMS](https://github.com/ninejh/hannun-calendar/releases/download/v1.0.0-beta.13/SHA256SUMS)
+beta.6 이하에서는 업데이트 기능이 없어요. 1.0.0을 직접 설치해 주세요. 이후 베타 버전에서는 한눈 캘린더 메뉴에서 **업데이트 확인…**을 선택할 수 있어요. 업데이트 설치 여부는 직접 결정할 수 있어요.
 
-초기 베타입니다. 업데이트 전에 중요한 일정과 보드 데이터를 백업하세요. 배포 파일의 검증 결과와 변경 사항·알려진 제한은 릴리스 노트를 확인하세요. 이번 준비에서는 실제 계정 연결과 실제 사용자 데이터 업그레이드를 검증하지 않았습니다. [INSTALL.md](INSTALL.md)를 확인하세요.
+실제 캘린더 계정의 연결과 동기화, 실제로 사용하던 보드의 업데이트는 아직 확인이 필요해요. 캘린더와 알림의 자동 검사는 모의 서비스로 진행했어요. 업데이트 전에 보드와 중요한 일정 데이터를 백업해 주세요. 트랙패드 스크롤 문제와 남은 확인 항목은 [v1.0.0 릴리스 노트](https://github.com/ninejh/hannun-calendar/releases/tag/v1.0.0)에서 볼 수 있어요.
 
-## 소스 빌드
+## 소스에서 빌드하기
 
-Apple Silicon Mac, macOS 14 이상, Swift 6, Python 3 및 Xcode 또는 Command Line Tools가 필요합니다. 앱에는 MIT 라이선스의 Sparkle 업데이트 프레임워크가 포함됩니다. [Sparkle 라이선스와 서드파티 고지](Vendor/Sparkle/LICENSE)를 확인하세요. 이 디렉터리에서 실행합니다.
+macOS 14 이상을 사용하는 Apple Silicon Mac, Swift 6가 포함된 Xcode 또는 Command Line Tools, Python 3가 필요해요. 이 디렉터리에서 실행해 주세요.
 
 ```sh
 zsh scripts/check.sh
 zsh scripts/build.sh
 ```
 
-결과는 `build/Hannun Calendar.app`입니다. 공식 다운로드가 Developer ID 서명되더라도 **로컬 소스 빌드는 ad hoc 서명**됩니다. 배포 서명과 공증은 게시자의 자격 증명이 필요한 별도 단계입니다. 이 소스에는 제품 코드와 빌드 검사가 포함되며 개발용 테스트 자료는 포함되지 않습니다.
-
-가상 데이터 데모가 필요하면 실행 중인 다른 사본을 직접 종료한 뒤 선택적으로 실행합니다.
+빌드 폴더에 ad hoc 서명된 **Hannun Calendar.app**이 생겨요. 예시 일정으로 둘러보려면 실행 중인 앱을 종료한 뒤 다음 명령을 실행해 주세요.
 
 ```sh
 open -n 'build/Hannun Calendar.app' --args --demo
 ```
 
-데모는 가상 일정, 메모리 보드와 가짜 외부 서비스를 사용합니다. 캘린더 연결 버튼을 명시적으로 선택해 macOS 캘린더 접근 권한을 요청합니다. 선택적인 명령줄 진단 보고서는 build 디렉터리 아래의 절대 경로만 허용합니다. 앱을 build 트리 밖으로 옮긴 경우에는 실행 작업 디렉터리의 `build/`가 진단 경로의 기준입니다.
+데모는 예시 일정과 임시 보드, 모의 서비스를 사용해요. [MIT 라이선스](LICENSE) · [Sparkle 라이선스와 고지](Vendor/Sparkle/LICENSE)
 
-## 개인정보와 제공업체
+## 캘린더와 개인정보
 
-앱 자체 계정·서버·분석 도구는 없습니다. 로컬 보드 파일은 암호화되지 않습니다. 캘린더 계정 인증·동기화는 macOS가 관리하며 앱에서 일정을 저장하거나 옮기면 원본 일정도 바뀝니다. 선택 기능인 날씨·환율 조회에는 고른 도시 좌표 또는 통화 코드와 일반 연결 정보가 제공업체로 전송됩니다. 설정에서 조회를 끌 수 있습니다. 해당 요청에 일정·메모·구독 이름이나 금액은 보내지 않습니다.
+macOS에 추가한 캘린더를 쓰려면 **캘린더 연결하기**를 선택해 주세요. 로그인과 동기화는 macOS가 관리해요. 기존 일정을 보려면 캘린더 전체 접근 권한을 허용해 주세요. 한눈 캘린더에서 일정을 저장하거나 옮기면 원본 일정도 바뀌어요.
 
-날씨는 [Open-Meteo](https://open-meteo.com/)의 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 데이터를 아이콘으로 요약합니다. 무료 호스팅 API는 [비상업적 이용 조건](https://open-meteo.com/en/terms)을 따릅니다. 환율은 [Frankfurter](https://frankfurter.dev/)의 ECB 데이터를 쓰며 [ECB 안내](https://www.ecb.europa.eu/services/using-our-site/disclaimer/html/index.en.html)를 따릅니다. 제공업체 약관은 앱의 MIT 라이선스와 별개입니다.
+메모, 프로젝트, 정기 결제, 배치, 설정은 이 Mac의 암호화되지 않은 파일에 저장돼요. 별도 앱 계정, 앱 서버, 사용 분석 기능은 없어요. 날씨와 환율을 조회할 때는 반올림한 도시 좌표나 통화 코드와 일반적인 연결 정보가 제공업체에 전송돼요. 설정에서 조회를 끌 수 있어요.
+
+날씨 아이콘은 Open-Meteo의 CC BY 4.0 데이터를 요약한 것이에요. 무료 날씨 서비스는 비상업용이에요. [Open-Meteo](https://open-meteo.com/) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) · [날씨 서비스 이용 조건](https://open-meteo.com/en/terms)
+
+환율은 Frankfurter가 제공하는 ECB 데이터를 사용해요. [Frankfurter](https://frankfurter.dev/) · [ECB 이용 안내](https://www.ecb.europa.eu/services/using-our-site/disclaimer/html/index.en.html)

@@ -448,7 +448,7 @@ struct LayoutSteps: Equatable, Sendable {
     }
 }
 
-/// D-86/D-90 logical point dimensions. No rounding, AppKit objects, caches, or I/O.
+/// Unrounded dimensions in logical points. No AppKit objects, caches, or I/O.
 struct PanelStepProfile: Equatable, Sendable {
     static let padding = 16.0, gap = 14.0, tolerance = 1e-7
     let viewport: LayoutViewport
@@ -799,7 +799,7 @@ struct BoardLayout: Codable, Equatable, Sendable {
     var hiddenSlots: Set<String> = []
     static let panelNames: Set<String> = ["today", "deadlines", "projects", "notes"]
     private static let legacySlots = ["projects":"wide", "today":"railTop", "deadlines":"railMiddle", "notes":"railBottom"]
-    // Compatibility for the schema2 bridge until T-013 installs the slot projection.
+    // Maps legacy hidden panel names to hidden layout slots for schema 2 compatibility.
     var hiddenPanels: Set<String> {
         get { Set(Self.legacySlots.compactMap { hiddenSlots.contains($0.value) ? $0.key : nil }) }
         set { hiddenSlots = Set(newValue.compactMap { Self.legacySlots[$0] }) }
@@ -905,11 +905,13 @@ struct BoardLayout: Codable, Equatable, Sendable {
                 let steps = try legacy.nearest(profile: PanelStepProfile(viewport: viewport))
                 layout.columnStep = steps.column.rawValue; layout.mainStep = steps.main.rawValue
                 layout.railTopStep = steps.railTop.rawValue; layout.railMiddleStep = steps.railMiddle.rawValue; layout.railBottomStep = steps.railBottom.rawValue
-            } else if legacy.hasRatio { throw BoardStorageError(.protectedData) }
+            } else if legacy.hasRatio { throw BoardStorageError(.protectedData, awaitingLayoutViewport: true) }
         }
         try layout.validate()
         if sourceVersion < 4 {
-            guard let viewport = decoder.userInfo[.layoutViewport] as? LayoutViewport else { throw BoardStorageError(.protectedData) }
+            guard let viewport = decoder.userInfo[.layoutViewport] as? LayoutViewport else {
+                throw BoardStorageError(.protectedData, awaitingLayoutViewport: true)
+            }
             layout = try GridResolver.migrate(layout, viewport: viewport)
         }
         return (layout, sourceVersion, repair)
@@ -1024,7 +1026,9 @@ struct BoardState: Codable, Equatable, Sendable {
             }
         }
         if !c.contains(.layout) && sourceVersion < 3 {
-            guard let viewport = decoder.userInfo[.layoutViewport] as? LayoutViewport else { throw BoardStorageError(.protectedData) }
+            guard let viewport = decoder.userInfo[.layoutViewport] as? LayoutViewport else {
+                throw BoardStorageError(.protectedData, awaitingLayoutViewport: true)
+            }
             var legacy = BoardLayout(); legacy.version = 3
             layout = try GridResolver.migrate(legacy, viewport: viewport)
         }
@@ -1068,8 +1072,10 @@ struct BoardStorageError: LocalizedError, Equatable, Sendable {
     let code: Code
     let committed: Bool
     let committedState: BoardState?
-    init(_ code: Code, committed: Bool = false, committedState: BoardState? = nil) {
+    fileprivate let awaitingLayoutViewport: Bool
+    init(_ code: Code, committed: Bool = false, committedState: BoardState? = nil, awaitingLayoutViewport: Bool = false) {
         self.code = code; self.committed = committed; self.committedState = committedState
+        self.awaitingLayoutViewport = awaitingLayoutViewport
     }
     var errorDescription: String? {
         switch code {
@@ -1157,9 +1163,49 @@ final class BoardStore {
     }
 }
 
+/// A separate inode stays locked when a save atomically replaces the board.
+final class BoardDestinationLock: Sendable {
+    enum Failure: Error { case held, unavailable }
+    private let descriptor: Int32
+    private let directoryDescriptor: Int32
+    private let name: String
+
+    fileprivate init(directory: Int32, name: String) throws {
+        let flags = O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK
+        var fd: Int32
+        repeat { fd = openat(directory, name, flags, mode_t(0o600)) } while fd < 0 && errno == EINTR
+        guard fd >= 0 else {
+            throw errno == EWOULDBLOCK ? Failure.held : Failure.unavailable
+        }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              info.st_uid == geteuid(), info.st_mode & 0o7777 == 0o600 || fchmod(fd, 0o600) == 0 else {
+            close(fd)
+            throw Failure.unavailable
+        }
+        let directoryFD = fcntl(directory, F_DUPFD_CLOEXEC, 0)
+        guard directoryFD >= 0 else {
+            close(fd)
+            throw Failure.unavailable
+        }
+        descriptor = fd
+        directoryDescriptor = directoryFD
+        self.name = name
+    }
+
+    /// Use the same directory inode and keep the board lock live throughout the file operation.
+    func withLockedBoardDirectory<T>(_ operation: (Int32) throws -> T) throws -> T {
+        guard name == "board.json.lock" else { throw Failure.unavailable }
+        return try withExtendedLifetime(self) { try operation(directoryDescriptor) }
+    }
+
+    // Leave the inode in place for the next launch. The kernel releases the lock on close or process exit.
+    deinit { close(directoryDescriptor); close(descriptor) }
+}
+
 struct LocalStateFile: BoardPersistence {
     let url: URL
-    /// T-014/T-013 inject the catalog's safe mapping; nil represents an unmapped Mac zone.
+    /// Injected from the weather catalog's safe mapping. A nil value denotes an unmapped Mac time zone.
     var defaultWeatherCityID: String? = nil
     /// Actual BoardRoot logical bounds; a missing viewport defers every legacy migration.
     var layoutViewport: LayoutViewport? = nil
@@ -1169,13 +1215,19 @@ struct LocalStateFile: BoardPersistence {
     private static let maximumBytes = 8 * 1_048_576
     private struct Version: Decodable { let version: Int? }
 
+    var destinationLockURL: URL { url.appendingPathExtension("lock") }
+    func acquireDestinationLock() throws -> BoardDestinationLock {
+        let lockFile = LocalStateFile(url: destinationLockURL)
+        return try lockFile.withDirectory { try BoardDestinationLock(directory: $0, name: lockFile.url.lastPathComponent) }
+    }
+
     func load() throws -> BoardState {
         guard try checkPath() else {
             var state = BoardState(); state.settings.weather.cityID = defaultWeatherCityID
             return state
         }
-        let original = try readFile(url)
-        let decoded = try decodeResult(original)
+        let original = try readFile(url, preserveOversizedSource: true)
+        let decoded = try decodeSource(original)
         let state = decoded.state
         if decoded.requiresWrite {
             do {
@@ -1196,8 +1248,8 @@ struct LocalStateFile: BoardPersistence {
     func save(_ state: BoardState) throws {
         guard state.layout.version == 4 else { throw BoardStorageError(.invalidData) }
         try state.validate()
-        let original = try checkPath() ? readFile(url) : nil
-        let decoded = try original.map { try decodeResult($0) }
+        let original = try checkPath() ? readFile(url, preserveOversizedSource: true) : nil
+        let decoded = try original.map { try decodeSource($0) }
         let data = try encode(state)
         try withDirectory { directory in
             let source = original == nil ? nil : try fingerprint()
@@ -1211,6 +1263,18 @@ struct LocalStateFile: BoardPersistence {
 
     private func decode(_ data: Data) throws -> BoardState {
         try decodeResult(data).state
+    }
+    private func decodeSource(_ data: Data) throws -> BoardDecodeResult {
+        do { return try decodeResult(data) }
+        catch let failure as BoardStorageError where !failure.awaitingLayoutViewport {
+            try? withDirectory { directory in
+                let original = try fingerprint()
+                guard try readFile(url) == data else { throw BoardStorageError(.conflict) }
+                try backup(data, prefix: protectedBackupPrefix, directory: directory, skipUnsafeCopies: true)
+                guard try fingerprint() == original, try readFile(url) == data else { throw BoardStorageError(.conflict) }
+            }
+            throw failure
+        }
     }
     private func decodeResult(_ data: Data) throws -> BoardDecodeResult {
         guard data.count <= Self.maximumBytes else { throw BoardStorageError(.protectedData) }
@@ -1248,15 +1312,86 @@ struct LocalStateFile: BoardPersistence {
         }
         return exists
     }
-    private func readFile(_ location: URL) throws -> Data {
-        let fd = open(location.path, O_RDONLY | O_NOFOLLOW)
+    private func readFile(_ location: URL, preserveOversizedSource: Bool = false) throws -> Data {
+        let fd = open(location.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw BoardStorageError(.protectedData) }
         defer { close(fd) }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_size <= Self.maximumBytes else { throw BoardStorageError(.protectedData) }
-        do { return try FileHandle(fileDescriptor: fd, closeOnDealloc: false).readToEnd() ?? Data() }
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw BoardStorageError(.protectedData) }
+        if info.st_size > Self.maximumBytes {
+            if preserveOversizedSource { try? preserveOversizedBoard(fd, source: Fingerprint(info)) }
+            throw BoardStorageError(.protectedData)
+        }
+        do {
+            let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: Int(info.st_size) + 1) ?? Data()
+            guard fstat(fd, &info) == 0, data.count <= Self.maximumBytes, data.count == info.st_size else {
+                if preserveOversizedSource, info.st_size > Self.maximumBytes {
+                    try? preserveOversizedBoard(fd, source: Fingerprint(info))
+                }
+                throw BoardStorageError(.protectedData)
+            }
+            return data
+        }
         catch { throw BoardStorageError(.protectedData) }
+    }
+
+    private var protectedBackupPrefix: String { url.deletingPathExtension().lastPathComponent + ".protected.backup" }
+
+    private func preserveOversizedBoard(_ descriptor: Int32, source: Fingerprint) throws {
+        try withDirectory { directory in
+            let sourceName = url.lastPathComponent
+            func sourceUnchanged() -> Bool {
+                var opened = stat(), named = stat()
+                return fstat(descriptor, &opened) == 0 && Fingerprint(opened) == source &&
+                    fstatat(directory, sourceName, &named, AT_SYMLINK_NOFOLLOW) == 0 && Fingerprint(named) == source
+            }
+            let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+            func matches(_ name: String) throws -> Bool {
+                let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+                guard fd >= 0 else { return false }
+                defer { close(fd) }
+                var info = stat()
+                guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o7777 == 0o600,
+                      info.st_nlink == 1, info.st_uid == geteuid(), info.st_size == source.size else { return false }
+                let stamp = Fingerprint(info)
+                let copy = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                try input.seek(toOffset: 0)
+                var remaining = source.size
+                while remaining > 0 {
+                    let length = Int(min(remaining, 65_536))
+                    guard let bytes = try input.read(upToCount: length), bytes.count == length,
+                          try copy.read(upToCount: length) == bytes else { return false }
+                    remaining -= Int64(length)
+                }
+                return fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 && Fingerprint(info) == stamp
+            }
+            guard sourceUnchanged() else { throw BoardStorageError(.conflict) }
+            let names = try backupNames(prefix: protectedBackupPrefix)
+            for name in names where (try? matches(name)) == true {
+                guard sourceUnchanged(), fsync(directory) == 0 else { throw BoardStorageError(.writeFailed) }
+                return
+            }
+            let staging = ".board-protected-" + UUID().uuidString.lowercased() + ".tmp"
+            try Self.writePrivate(name: staging, directory: directory, removeOnFailure: true) { fd in
+                try input.seek(toOffset: 0)
+                var remaining = source.size
+                while remaining > 0 {
+                    let length = Int(min(remaining, 65_536))
+                    guard let bytes = try input.read(upToCount: length), bytes.count == length else {
+                        throw BoardStorageError(.conflict)
+                    }
+                    try Self.writeAll(bytes, to: fd)
+                    remaining -= Int64(length)
+                }
+            }
+            defer { unlinkat(directory, staging, 0) }
+            try fault?(.backupWritten)
+            guard try matches(staging), sourceUnchanged() else { throw BoardStorageError(.conflict) }
+            let name = backupName(prefix: protectedBackupPrefix, hasCollision: !names.isEmpty)
+            guard renameatx_np(directory, staging, directory, name, UInt32(RENAME_EXCL)) == 0,
+                  fsync(directory) == 0 else { throw BoardStorageError(.writeFailed) }
+            try fault?(.backupVerified)
+        }
     }
     private func withDirectory<T>(_ action: (Int32) throws -> T) throws -> T {
         _ = try checkPath()
@@ -1270,11 +1405,20 @@ struct LocalStateFile: BoardPersistence {
         guard fchmod(directory, 0o700) == 0 else { throw BoardStorageError(.writeFailed) }
         return try action(directory)
     }
-    private func writePrivate(_ data: Data, name: String, directory: Int32) throws {
-        let fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+    static func writePrivate(name: String, directory: Int32, removeOnFailure: Bool = false, contents: (Int32) throws -> Void) throws {
+        let fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
         guard fd >= 0 else { throw BoardStorageError(.writeFailed) }
         defer { close(fd) }
-        guard fchmod(fd, 0o600) == 0 else { throw BoardStorageError(.writeFailed) }
+        do {
+            guard fchmod(fd, 0o600) == 0 else { throw BoardStorageError(.writeFailed) }
+            try contents(fd)
+            guard fsync(fd) == 0 else { throw BoardStorageError(.writeFailed) }
+        } catch {
+            if removeOnFailure { unlinkat(directory, name, 0) }
+            throw error
+        }
+    }
+    static func writeAll(_ data: Data, to fd: Int32) throws {
         try data.withUnsafeBytes { bytes in
             var offset = 0
             while offset < bytes.count {
@@ -1284,20 +1428,30 @@ struct LocalStateFile: BoardPersistence {
                 offset += count
             }
         }
-        guard fsync(fd) == 0 else { throw BoardStorageError(.writeFailed) }
+    }
+    private func writePrivate(_ data: Data, name: String, directory: Int32) throws {
+        try Self.writePrivate(name: name, directory: directory) { try Self.writeAll(data, to: $0) }
     }
     private struct Fingerprint: Equatable {
+        let device: Int32
         let inode: UInt64
         let mode: UInt16
         let size: Int64
         let seconds: Int
         let nanoseconds: Int
+        let changed: Int
+        let changedNanoseconds: Int
+
+        init(_ info: stat) {
+            device = info.st_dev; inode = info.st_ino; mode = info.st_mode; size = info.st_size
+            seconds = info.st_mtimespec.tv_sec; nanoseconds = info.st_mtimespec.tv_nsec
+            changed = info.st_ctimespec.tv_sec; changedNanoseconds = info.st_ctimespec.tv_nsec
+        }
     }
     private func fingerprint() throws -> Fingerprint {
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw BoardStorageError(.protectedData) }
-        return Fingerprint(inode: info.st_ino, mode: info.st_mode, size: info.st_size,
-                           seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec)
+        return Fingerprint(info)
     }
     private func backupPrefix(_ decoded: BoardDecodeResult) -> String {
         switch decoded.migrationKind {
@@ -1306,22 +1460,37 @@ struct LocalStateFile: BoardPersistence {
         case .none: "board.v4.layout3.backup"
         }
     }
-    private func backup(_ data: Data, prefix: String, directory: Int32) throws {
-        let parent = url.deletingLastPathComponent()
-        let names = try FileManager.default.contentsOfDirectory(atPath: parent.path)
+    private func backupNames(prefix: String) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)
             .filter { $0 == prefix + ".json" || ($0.hasPrefix(prefix + "-") && $0.hasSuffix(".json")) }.sorted()
+    }
+    private func backupName(prefix: String, hasCollision: Bool) -> String {
+        hasCollision ? prefix + "-" + UUID().uuidString.lowercased() + ".json" : prefix + ".json"
+    }
+    private func backup(_ data: Data, prefix: String, directory: Int32, skipUnsafeCopies: Bool = false) throws {
+        let parent = url.deletingLastPathComponent()
+        let names = try backupNames(prefix: prefix)
         let hash = SHA256.hash(data: data)
         for name in names {
             var info = stat()
-            guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFREG else { throw BoardStorageError(.protectedData) }
-            let existing = try readFile(parent.appendingPathComponent(name))
-            if info.st_mode & 0o777 == 0o600, existing == data, SHA256.hash(data: existing) == hash {
+            let existing: Data
+            do {
+                guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFREG else {
+                    throw BoardStorageError(.protectedData)
+                }
+                existing = try readFile(parent.appendingPathComponent(name))
+            } catch {
+                if skipUnsafeCopies { continue }
+                throw error
+            }
+            if info.st_mode & 0o7777 == 0o600, existing == data, SHA256.hash(data: existing) == hash {
+                guard fsync(directory) == 0 else { throw BoardStorageError(.writeFailed) }
                 try fault?(.backupVerified)
                 return
             }
         }
-        let name = names.isEmpty ? prefix + ".json" : prefix + "-" + UUID().uuidString.lowercased() + ".json"
-        try writePrivate(data, name: name, directory: directory)
+        let name = backupName(prefix: prefix, hasCollision: !names.isEmpty)
+        try Self.writePrivate(name: name, directory: directory, removeOnFailure: true) { try Self.writeAll(data, to: $0) }
         try fault?(.backupWritten)
         var info = stat()
         let copy = try readFile(parent.appendingPathComponent(name))

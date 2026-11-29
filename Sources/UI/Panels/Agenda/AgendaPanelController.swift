@@ -273,7 +273,16 @@ struct AgendaProjection: Equatable {
         return timeFormatter.string(from: event.item.start)
     }
     private func act(_ id: String) {
-        if id == "agenda-back-today" { context.presentation.send(.followToday); return }
+        if id == "agenda-back-today" {
+            let focus = context.focus
+            let wasFocused = focus.focusedID == FocusID(id)
+            let keyboard = focus.keyboardFocus
+            context.presentation.send(.followToday)
+            if wasFocused, focus.focusedID == nil {
+                focus.focus(FocusID("agenda-add"), keyboard: keyboard)
+            }
+            return
+        }
         if id == prefix + "todo-add" {
             let rect = surface.items.first { $0.id == id }?.rect ?? .zero
             let anchor = StableAnchor(target: .control(id), boardRect: boardRect(rect, from: surface), returnFocusID: FocusID(id))

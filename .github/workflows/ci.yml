@@ -1,0 +1,59 @@
+name: macOS native source checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: macos-native-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  source:
+    # Standard hosted runner, public-source checks only; no installation or credentials.
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      HANNUN_BUILD_DIR: build/ci
+      PYTHONDONTWRITEBYTECODE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Public-source secret patterns
+        run: |
+          patterns='-----BEGIN ([A-Z]+ )*PRIVATE KEY-----|gh[pousr]_[[:alnum:]]{25,}|github_pat_[[:alnum:]_]{25,}|sk-(ant-)?[[:alnum:]_-]{30,}|AKIA[[:upper:][:digit:]]{16}|AIza[[:alnum:]_-]{35}|xox[baprs]-[[:alnum:]-]{12,}'
+          result=0
+          git grep -IlE -e "$patterns" -- . || result=$?
+          if [ "$result" -ne 1 ]; then
+            exit 1
+          fi
+      - name: Record preinstalled toolchain
+        run: |
+          mkdir -p "$HANNUN_BUILD_DIR"
+          xcrun swiftc --version
+          xcrun --show-sdk-version
+          python3 --version
+      - name: Native source, localization and resource policy
+        run: zsh scripts/check.sh 2>&1 | tee "$HANNUN_BUILD_DIR/check.log"
+      - name: Native executable and build-policy tests
+        run: zsh scripts/test.sh --target CoreTests --target PanelDomainTests --target ExternalDataTests --target PanelServiceTests 2>&1 | tee "$HANNUN_BUILD_DIR/test.log"
+      - name: Optimized production build and signature policy
+        run: zsh scripts/build.sh 2>&1 | tee "$HANNUN_BUILD_DIR/build.log"
+      - name: Record separate integration gates
+        if: ${{ !cancelled() }}
+        run: |
+          echo 'Native AX suites, approved native visual comparison, resource profiling and real OS/provider checks are NOT RUN by this source job.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'A source check or policy-fixture PASS does not establish application behavior, visual approval or resource compliance.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain source verification evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-source-verification
+          retention-days: 3
+          if-no-files-found: warn
+          path: |
+            build/ci/*.log
+            build/ci/*source-sha256.json

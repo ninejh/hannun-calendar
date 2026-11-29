@@ -87,7 +87,9 @@ def validate_cities(value):
 def validate_plist(info):
     require(info.get('CFBundleIdentifier') == 'io.github.ninejh.hannuncalendar', 'Unexpected production bundle ID')
     require(info.get('CFBundleExecutable') == 'HannunCalendar', 'Unexpected executable')
-    require(info.get('CFBundleShortVersionString') == '1.0', 'Unexpected application version')
+    short_version = info.get('CFBundleShortVersionString')
+    require(isinstance(short_version, str) and re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,2}', short_version),
+            'Invalid application version')
     updater_keys = {'SUFeedURL', 'SUPublicEDKey', 'SUEnableInstallerLauncherService',
                     'SUVerifyUpdateBeforeExtraction', 'SURequireSignedFeed', 'SUSignedFeedFailureExpirationInterval',
                     'SUEnableSystemProfiling', 'SUShowReleaseNotes', 'SUEnableAutomaticChecks',

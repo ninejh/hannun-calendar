@@ -239,7 +239,7 @@ final class NotificationService {
                 guard let today = DateOnly(date: clock.snapshot.now.date, timeZone: clock.snapshot.timeZone) else { return }
                 let liveSchedules = Set(store.state.subscriptions.map(\.scheduleID))
                 var next = store.state
-                // D-65 permits only >400 civil-day billing records. Keep any key whose
+                // Only billing records older than 400 civil days are eligible for pruning. Keep any key whose
                 // schedule can still recur after a clock rewind, and every uncertain attempt.
                 // Startup has no live Undo tombstones; ordinary ticks/edits never prune.
                 next.notificationAttempts.removeAll { attempt in
